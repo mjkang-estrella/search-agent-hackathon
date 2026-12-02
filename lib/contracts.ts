@@ -2,10 +2,7 @@
 // Convex validators live in convex/validators.ts and mirror these shapes.
 import { z } from "zod";
 
-export const SCENARIO_IDS = ["creative", "firmware", "civic"] as const;
-export type ScenarioId = (typeof SCENARIO_IDS)[number];
-
-export const PROMPT_VERSION = "2026-11-14.2";
+export const PROMPT_VERSION = "2026-12-02.1";
 
 export type Audience = "network" | "private";
 export type IntentionStatus = "draft" | "approved" | "hidden" | "withdrawn";
@@ -59,21 +56,6 @@ export function toNetworkCard(card: IntentionCard): NetworkCard {
   };
 }
 
-export type SharedFields = { aim: boolean; blocker: boolean; contributions: boolean; timing: boolean; constraints: boolean };
-
-/** Project the requester's card to exactly the fields they chose to share in an introduction. */
-export function sharedProjection(card: IntentionCard, fields: SharedFields): NetworkCard {
-  return {
-    title: card.title,
-    aim: fields.aim ? card.aim : "(not shared)",
-    blocker: fields.blocker ? card.blocker : null,
-    contributions: fields.contributions ? card.contributions : [],
-    timing: fields.timing ? card.timing : null,
-    hardConstraints: fields.constraints ? card.hardConstraints : [],
-    softConstraints: fields.constraints ? card.softConstraints : [],
-  };
-}
-
 /** The only content allowed to leave the application in a Telem query. */
 export type ExternalBrief = {
   sharedTopics: string[];
@@ -82,7 +64,6 @@ export type ExternalBrief = {
   blockedTerms: string[];
 };
 
-export type RunMode = "live" | "replay";
 export type RunStage =
   | "created"
   | "solution_planning"
@@ -114,43 +95,9 @@ export type ConstraintResult = "meets" | "conflicts" | "unknown";
 export type OptionKind = "public" | "member" | "combined";
 export type CounterpartOutcome = "compatible" | "needs_input" | "decline";
 
-export type IntroductionState =
-  | "drafted"
-  | "requester_approved"
-  | "counterpart_checked"
-  | "pending_acceptance"
-  | "accepted"
-  | "declined";
-
-/** Synthetic member intention used by fixtures. */
-export type FixtureMember = {
-  key: string; // stable id, e.g. "theo-composer"
-  displayName: string; // always rendered with a "Synthetic" label
-  scenarioId: ScenarioId | "general";
-  contact: string; // synthetic contact, revealed only after mutual acceptance
-  profile: string; // whole-profile text for the profile-embedding baseline
-  intention: IntentionCard;
-  shareableWithRequesters: string[]; // details this member allows a counterpart check to share
-  notes: string; // why this member exists in the dataset (fixture documentation)
-};
-
-export type FixtureScenario = {
-  id: ScenarioId;
-  label: string;
-  requesterName: string;
-  context: string; // selected text that a requester pastes
-};
-
-export type EvalCase = {
-  id: string;
-  scenarioId: ScenarioId | "general"; // "general" = newly typed intention with no scenario template
-  description: string;
-  requester: IntentionCard; // an approved requester intention
-  relevantMemberKeys: string[]; // useful members (empty for a no-match case)
-  hardConflictMemberKeys: string[]; // must never appear in recommendations
-  misleadingMemberKeys: string[]; // interest overlap but no relevant intention
-  followUp: "expected" | "skip" | "either"; // whether a follow-up public search is justified
-};
+/** Topics a member would not want matched with other members. An intention about one of them gets public options only. */
+export const SENSITIVE_CATEGORIES = ["health", "money_trouble", "relationships", "housing", "travel_dates", "location", "other"] as const;
+export type SensitiveCategory = (typeof SENSITIVE_CATEGORIES)[number];
 
 // ---------- Structured model outputs ----------
 
@@ -189,6 +136,12 @@ export const zIntentionDraft = z.object({
   blockedTerms: z
     .array(z.string())
     .describe("Names, contact details, and private terms that must not appear in public queries"),
+  sensitive: z
+    .enum(SENSITIVE_CATEGORIES)
+    .nullable()
+    .describe(
+      "Set when the intention itself is about the person's health, money trouble, a personal relationship, their housing situation, their travel dates, or where they are. Null otherwise. A professional project in one of these fields is not sensitive",
+    ),
 });
 export type IntentionDraft = z.infer<typeof zIntentionDraft>;
 
@@ -327,7 +280,12 @@ export const zRanking = z.object({
   ),
 });
 
-export const zIntroDraft = z.object({ message: z.string() });
+export const zIdeas = z.object({
+  ideas: z
+    .array(zIntentionDraft.omit({ evidence: true, questions: true }).extend({ basis: z.string().describe("The profile facts this idea rests on, in one sentence") }))
+    .max(2)
+    .describe("New intentions the profile supports and the person does not already have. Usually empty or one"),
+});
 
 export const zPeoplePick = z.object({
   picks: z

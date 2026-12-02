@@ -52,24 +52,15 @@ export function UnknownTag({ className }: { className?: string }) {
   );
 }
 
-/** Labels a synthetic member or simulated step. Used wherever a sample appears. */
-export function SampleTag({ className, children = "Sample" }: { className?: string; children?: string }) {
-  return (
-    <span className={cn("inline-flex h-5 items-center rounded-full bg-[var(--chip)] px-2 text-[11px] font-medium whitespace-nowrap text-muted-foreground", className)}>
-      {children}
-    </span>
-  );
-}
-
-type Source = "public" | "sample" | "inferred";
+type Source = "public" | "member" | "inferred";
 
 const SOURCE = {
   public: { Icon: Globe, label: "Public page", title: "Found on a public page", className: "border-[color-mix(in_srgb,var(--relay-purple-strong)_35%,transparent)] bg-white text-[var(--relay-purple-strong)]" },
-  sample: { Icon: UserRound, label: "Sample member", title: "A fictional member made for this demo", className: "border-[color-mix(in_srgb,var(--relay-peach-ink)_35%,transparent)] bg-[var(--relay-peach-soft)] text-[var(--relay-peach-ink)]" },
+  member: { Icon: UserRound, label: "Relay member", title: "Another member's intention. Names are shared only after you both accept.", className: "border-[color-mix(in_srgb,var(--relay-peach-ink)_35%,transparent)] bg-[var(--relay-peach-soft)] text-[var(--relay-peach-ink)]" },
   inferred: { Icon: Sparkles, label: "Inferred", title: "Reasoned by the AI, not quoted from a source", className: "border-dashed border-[color-mix(in_srgb,var(--ink-muted)_55%,transparent)] text-[var(--ink-muted)]" },
 } as const;
 
-/** Says where a claim on the board came from: a public page, a sample member, or the AI's own reasoning (dashed). */
+/** Says where a claim on the board came from: a public page, another member's intention, or the AI's own reasoning (dashed). */
 export function SourceMark({ kind, children, className }: { kind: Source; children?: string; className?: string }) {
   const { Icon, label, title, className: tone } = SOURCE[kind];
   return (

@@ -1,28 +1,12 @@
 import assert from "node:assert/strict";
 import { ConvexProvider, ConvexReactClient } from "convex/react";
-import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { authorLinks, personExplanation, publicHttpUrl, recordedPostPreviews } from "../lib/people";
-import { demoPortrait } from "../lib/demo-portraits";
-import { MEMBERS } from "../convex/fixtures/data";
-import { EXTRA_MEMBERS } from "../convex/fixtures/persona";
 import { normalizeSearch } from "../convex/telem";
 import { PublicPersonCard } from "../components/public-person-card";
 import type { ComponentProps } from "react";
 import type { Id } from "../convex/_generated/dataModel";
-
-test("every sample member has a distinct local generated portrait", () => {
-  const portraits = [...MEMBERS, ...EXTRA_MEMBERS].map((m) => {
-    const path = demoPortrait(m.key);
-    assert.ok(path && existsSync(`public${path}`), m.key);
-    const bytes = readFileSync(`public${path}`);
-    assert.equal(bytes.toString("ascii", 8, 12), "WEBP");
-    return path;
-  });
-  assert.equal(new Set(portraits).size, portraits.length);
-  assert.equal(demoPortrait("not-a-demo-member"), null);
-});
 
 test("a post thumbnail is never used as the author's face", () => {
   assert.deepEqual(authorLinks({ author: "someone", thumbnail: "https://example.com/post.jpg" }, { thumbnail: "https://example.com/post.jpg" }), { avatarUrl: null, profileUrl: null });
@@ -62,7 +46,7 @@ test("invented quotes and failed model picks remain unverified leads", () => {
   }
 });
 
-test("older demos recover only source previews from recordings", () => {
+test("recorded responses give source previews only", () => {
   assert.equal(recordedPostPreviews({ hits: [{ url: "https://example.com", snippet: post.snippet, query: "not returned" }] }).get("https://example.com"), post.snippet);
   assert.equal(recordedPostPreviews(undefined).size, 0);
 });

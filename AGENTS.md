@@ -4,15 +4,21 @@ Use the pstack skills at https://github.com/cursor/plugins/tree/main/pstack duri
 
 Apply the pstack unslop skill to documentation, implementation notes, and user-facing explanations. Its source is https://github.com/cursor/plugins/blob/main/pstack/skills/unslop/SKILL.md. Use the technical-writing skill for documentation structure and sentences.
 
-The stack is Next.js, TypeScript, Convex, Telem AI, and OpenAI. Convex hosts the backend and Vercel hosts the app.
+The stack is Next.js, TypeScript, Convex, Supermemory, Telem AI, and OpenAI. Convex hosts the backend and sign-in. Vercel hosts the app.
 
-This is a hackathon demo for general consumers, not an enterprise product. Optimize for a working, intuitive demo. Do not add permission, approval, or sharing-review steps. Memories arrive through Relay's memory MCP (`convex/http.ts`) or the demo persona, and each one starts discovery automatically. Google sign-in (Convex Auth v2, `convex/auth.ts`) is optional for the board and required for a memory MCP link. Keep the guest path working. People search uses Telem's social providers to show public posts with source links.
+Relay is an agent-first product for consumers. A member connects the agent they already use, such as Grok, through Relay's MCP server (`convex/http.ts`) and the Relay skill (`public/relay-skill/SKILL.md`). The agent saves memories, and each memory starts discovery automatically. The site shows the board, proposals, and chat.
 
-The app is one page: memories, the intentions extracted from them, ways to get there, and a proposed next step. Keep the UI minimal and direct. Prefer short labels and one clear action over explanatory text.
+Membership is invite-only, and every member is in one pool. Sign-in is Google or GitHub through Convex Auth v2 (`convex/auth.ts`). There is no guest path and no email. Signed-out visitors see the landing page. Every public Convex function takes its member from the session, never from an argument (`convex/members.ts`).
 
-Keep the product general across personal, professional, creative, and community intentions. The LLM proposes solutions and counterpart capabilities. Telem finds public evidence. Convex searches member intentions. Demo scenarios are sample inputs, not limits on what the app can handle.
+Connecting an agent is the member's standing consent. Do not add a per-memory or per-intention approval step. Sensitive topics stay out of member matching (`sensitive` on an intention makes it private).
 
-Members, their contacts, and acceptance are synthetic. Label them as samples. Never invent public results.
+Relay is the matchmaker (`convex/matchmaker.ts`). No person reviews a match. A proposal is blind: it never names the other member. The member on the need side answers first. Names and the chat open only after both accept. Proactiveness (`lib/proactiveness.ts`) sets how often Relay proposes to a member, and it learns from their answers.
+
+Raw memory text lives only in Supermemory, one container per member (`convex/supermemory.ts`). Convex holds titles, intentions, matches, proposals, and chat. Do not store memory text in a Convex table, a log, or the Agent component.
+
+Relay reaches a member through their agent. `convex/delivery.ts` calls the agent's wake webhook, and the agent pulls with `get_updates`. The admin role manages invites, removals, and reports. It has no say over matches.
+
+Keep the UI minimal and direct. Prefer short labels and one clear action over explanatory text. Keep the product general across personal, professional, creative, and community intentions. The LLM proposes solutions and counterpart capabilities. Telem finds public evidence. Convex searches member intentions. Never invent members, public results, or willingness to connect. People search through Telem's social providers is off unless `PEOPLE_SEARCH` is `on`.
 
 <!-- BEGIN:nextjs-agent-rules -->
 

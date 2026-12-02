@@ -7,40 +7,44 @@ import type { ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
-import { Account } from "@/components/account";
-import { LoadingBlock, SiteHeader } from "@/components/shell";
-import { useSessionId } from "@/components/providers";
+import { MemberShell } from "@/components/member-shell";
+import { LoadingBlock } from "@/components/shell";
 import { RunContext } from "@/components/run-context";
 import { cn } from "@/lib/utils";
-import { clockTime } from "@/lib/format";
+import { dateTime } from "@/lib/format";
 
+/** The frame for one search: its intention, when it ran, and the two views of it. */
 export function RunLayout({ children }: { children: ReactNode }) {
-  const { runId } = useParams<{ runId: string }>();
+  return (
+    <MemberShell>
+      <Run>{children}</Run>
+    </MemberShell>
+  );
+}
+
+function Run({ children }: { children: ReactNode }) {
+  const { runId } = useParams<{ runId: Id<"runs"> }>();
   const pathname = usePathname();
-  const sessionId = useSessionId();
-  const view = useQuery(api.discovery.getDiscovery, sessionId ? { sessionId, runId: runId as Id<"runs"> } : "skip");
+  const view = useQuery(api.discovery.getDiscovery, { runId });
   // Back to the board with this memory and intention open, not the first one.
-  const back = view?.intention?.memoryId ? `/?m=${view.intention.memoryId}&i=${view.intention._id}` : "/";
+  const back = view?.intention ? `/?i=${view.intention._id}` : "/";
   const tabs = [
     { href: `/r/${runId}`, label: "How we found these" },
     { href: `/r/${runId}/evidence`, label: "Sources" },
   ];
 
   return (
-    <div className="min-h-screen">
-      <SiteHeader>
-        <Account />
-      </SiteHeader>
-      <div className="mx-auto max-w-[1280px] px-5 pt-2">
+    <>
+      <div className="pt-2">
         <Link href={back} className="-ml-1 inline-flex min-h-10 items-center gap-1.5 px-1 text-[13px] font-semibold text-[var(--airmail)] hover:underline">
-          <ArrowLeft aria-hidden className="size-3.5" /> Back to memories
+          <ArrowLeft aria-hidden className="size-3.5" /> Back to the board
         </Link>
         {view ? (
           <div className="mt-1 flex flex-wrap items-end justify-between gap-3">
             <div>
               <h1 className="text-[26px] leading-tight font-extrabold tracking-[-0.02em]">{view.intention?.title ?? "Search"}</h1>
               <p className="text-[13px] text-muted-foreground">
-                {view.run.mode === "replay" ? `Replay of a run recorded at ${clockTime(view.run.recordedAt ?? view.run.startedAt)}` : `Live search at ${clockTime(view.run.startedAt)}`}
+                Searched {dateTime(view.run.startedAt)}
                 {view.run.stale ? " · outdated, the intention changed" : ""}
               </p>
             </div>
@@ -62,15 +66,15 @@ export function RunLayout({ children }: { children: ReactNode }) {
           </div>
         ) : null}
       </div>
-      <main className="mx-auto max-w-[1280px] px-5 pt-6 pb-12">
-        {!sessionId || view === undefined ? (
+      <div className="pt-6">
+        {view === undefined ? (
           <LoadingBlock />
         ) : view === null ? (
-          <p className="text-sm text-muted-foreground">This search belongs to another browser session.</p>
+          <p className="text-sm text-muted-foreground">This search isn&apos;t on your board. It may have been deleted.</p>
         ) : (
           <RunContext.Provider value={view}>{children}</RunContext.Provider>
         )}
-      </main>
-    </div>
+      </div>
+    </>
   );
 }

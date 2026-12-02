@@ -163,9 +163,9 @@ components:
 
 **Creative North Star: "The Airmail Board"**
 
-Relay is one calm page that a judge can follow over a screen share. White cards sit on a warm light ground. Lavender marks selection and primary actions. Peach marks the proposed next step. Everything else stays quiet, so the person, page, or post being suggested gets the attention.
+Relay is a calm site that a member can read at a glance. White cards sit on a warm light ground. Lavender marks selection and primary actions. Peach marks the proposed next step. Everything else stays quiet, so the person, page, or post being suggested gets the attention.
 
-Provenance is the one place the system becomes expressive. A dashed oval Inferred postmark sits on LLM ideas, and a solid Public source postmark sits on Telem sources. Sample members carry a labeled source mark. Fit is said in words, never as a score.
+Provenance is the one place the system becomes expressive. A dashed oval Inferred postmark sits on LLM ideas, and a solid Public source postmark sits on Telem sources. A member match carries a Member intention source mark and never a name or a picture. Fit is said in words, never as a score.
 
 **Key Characteristics:**
 - Violet and peach follow the Relay logo. Red identifies failures.
@@ -182,7 +182,7 @@ Violet and peach on a warm white ground. All colors are CSS custom properties in
 - **Airmail tint** (`--airmail-tint`, `--airmail-tint-strong`): the "Open" link button and the globe avatar for public pages.
 - **Ground, card, tint, chip** (`--ground`, `--card`, `--tint`, `--chip`, `--chip-strong`): the page, cards, the memory quote, and tags or chips, from lightest to darkest.
 - **Kraft** (`--kraft-soft`, `--kraft-ink`): "Great fit" and "Unknown" tags only.
-- **Red** (`--airmail-red`, `--red-soft`, `--red-tint`): failures and the demo persona's avatar.
+- **Red** (`--airmail-red`, `--red-soft`, `--red-tint`): failures.
 - **Success** (`--success`, `--success-soft`): completed steps and "Connected".
 - **Postmark** (`--postmark`): provenance stamps only.
 
@@ -208,12 +208,14 @@ Radii come from `--radius` (0.5rem) through the Tailwind theme: cards and tiles 
 
 ## Components
 
-- **Tile** (`app/page.tsx`): a full-width button with `aria-pressed`. White at rest, lavender when selected.
+- **Tile** (`components/board.tsx`): a full-width button with `aria-pressed`. White at rest, lavender when selected.
 - **WayCard and PublicPersonCard**: card, avatar, title row with tags, "Why this fits", and one action at the foot.
-- **Idea for you**: a peach feature block with the proposal and a progress bar while searches run.
+- **ProposalCard** (`components/proposal-card.tsx`): a peach feature block for a blind proposal. It shows the other member's intention, the reason for the fit, Accept, and the decline reasons. The board shows waiting proposals first, with a progress bar while searches run.
 - **Add a memory**: a native `<dialog>` opened with `showModal()`. It traps focus, closes on Escape or a backdrop click (except while reading), and returns focus to the + button. It is a bottom sheet on phones.
 - **Run step** (`app/r/[runId]/page.tsx`): a card with a status dot, a label, and a summary. Steps with details are `<details>` elements. Active and failed steps get a 2px ring.
-- **SampleTag, UnknownTag, Postmark** (`components/stamps.tsx`).
+- **UnknownTag, Postmark, SourceMark** (`components/stamps.tsx`).
+- **CopyField and ConfirmAction** (`components/actions.tsx`): a value with a copy button, and a two-step confirm for actions that cannot be undone.
+- **MemberShell** (`components/member-shell.tsx`): the member header with links to the board, the inbox, chat, Connect, and Settings. It sends signed-out visitors to the landing page.
 - **SiteHeader** (`components/shell.tsx`): the Relay logo and account controls on secondary pages. The board uses the same logo and spacing.
 
 ## Do's and Don'ts

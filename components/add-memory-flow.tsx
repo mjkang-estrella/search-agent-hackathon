@@ -7,8 +7,6 @@ import { toast } from "sonner";
 import { ArrowRight, Check, Loader2, RotateCw, Sparkles, X } from "lucide-react";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
-import type { Id } from "@/convex/_generated/dataModel";
-import { useSessionId } from "@/components/providers";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { errorText } from "@/lib/format";
@@ -27,8 +25,9 @@ const EXAMPLES = [
 
 const searching = (i: Pick<Intention, "state">) => i.state === "planning" || i.state === "searching";
 
-export function intentionLabel(i: Pick<Intention, "inferred" | "kind">) {
-  return i.inferred ? "Spotted by your agent" : i.kind === "offer" ? "You could help" : "You need";
+/** Where an intention came from, in a few words. An idea belongs to no memory: Relay proposed it from the member's profile. */
+export function intentionLabel(i: Pick<Intention, "inferred" | "kind">, idea = false) {
+  return idea ? "Idea from Relay" : i.inferred ? "Spotted by Relay" : i.kind === "offer" ? "You could help" : "You need";
 }
 
 /**
@@ -46,7 +45,6 @@ export function AddMemoryFlow({
   onClose: () => void;
   onDone: (memoryId: string, intentionId: string) => void;
 }) {
-  const sessionId = useSessionId();
   const add = useAction(api.intentions.addMemory);
   const dialog = useRef<HTMLDialogElement>(null);
   const [text, setText] = useState("");
@@ -77,10 +75,9 @@ export function AddMemoryFlow({
   const view = step === "found" && found.length === 0 ? "reading" : step;
 
   async function submit() {
-    if (!sessionId) return;
     setStep("reading");
     try {
-      setIds(await add({ sessionId, text, scenarioId: null }));
+      setIds(await add({ text }));
       setStep("found");
     } catch (e) {
       toast.error(errorText(e));
@@ -137,6 +134,7 @@ export function AddMemoryFlow({
             aria-label="Memory"
             value={text}
             onChange={(e) => setText(e.target.value)}
+            maxLength={8000}
             placeholder="Something you want, enjoy, or have lying around"
             className="resize-none rounded-2xl bg-[var(--ground)] p-3.5 text-[16px]"
           />
@@ -151,7 +149,7 @@ export function AddMemoryFlow({
               </button>
             ))}
           </div>
-          <Button className="mt-5 h-11 w-full rounded-full text-[15px] font-bold" disabled={text.trim().length < 12 || !sessionId} onClick={submit}>
+          <Button className="mt-5 h-11 w-full rounded-full text-[15px] font-bold" disabled={text.trim().length < 20} onClick={submit}>
             Find intentions <ArrowRight aria-hidden className="size-4" />
           </Button>
         </>
@@ -217,20 +215,18 @@ export function AddMemoryFlow({
   );
 }
 
-/** Under the ways: saved-results label, "Search again", and the trace link. */
+/** Under the ways: "Search again" and the link to how the results were found. */
 export function WaysFooter({ intention }: { intention: Pick<Intention, "_id" | "state" | "run"> }) {
-  const sessionId = useSessionId();
   const again = useMutation(api.intentions.searchAgain);
   const [busy, setBusy] = useState(false);
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 pt-1 text-[13px]">
-      {intention.run?.saved ? <span className="text-muted-foreground">Saved results</span> : null}
       <button
-        disabled={busy || searching(intention) || !sessionId}
+        disabled={busy || searching(intention)}
         onClick={async () => {
           setBusy(true);
           try {
-            await again({ sessionId: sessionId!, intentionId: intention._id as Id<"intentions"> });
+            await again({ intentionId: intention._id });
           } catch (e) {
             toast.error(errorText(e));
           } finally {

@@ -4,7 +4,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import { ArrowRight, Check, ChevronDown, CircleAlert, CircleDashed, Loader2, Minus } from "lucide-react";
 import { Panel } from "@/components/shell";
-import { Postmark, SampleTag } from "@/components/stamps";
+import { Postmark } from "@/components/stamps";
 import { useRun, type RunView } from "@/components/run-context";
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -50,7 +50,7 @@ export default function FollowDiscovery() {
   const found = ways + view.publicPosts;
   const running = run.status === "running";
   const noWays = !running && found === 0;
-  const back = view.intention?.memoryId ? `/?m=${view.intention.memoryId}&i=${view.intention._id}` : "/";
+  const back = view.intention ? `/?i=${view.intention._id}` : "/";
 
   const fu = run.followUp;
   const followUpText = fu.status === "skipped" ? "Not needed" : fu.status === "running" ? "Searching again" : fu.status === "succeeded" ? "Searched once more" : fu.status === "failed" ? "Failed" : "Waiting";
@@ -79,7 +79,7 @@ export default function FollowDiscovery() {
         <Step
           status={branchStatus(run.branches.public)}
           title="Public web"
-          summary={run.branches.public === "skipped" ? "Skipped" : `${queries.length} searches · ${view.sources.length} sources`}
+          summary={`${queries.length} searches · ${view.sources.length} sources`}
           meta="Telem"
         >
           <DetailList label="Searches" items={queries.map((q) => `“${q}”`)} />
@@ -114,8 +114,7 @@ export default function FollowDiscovery() {
         <Step
           status={branchStatus(run.branches.members)}
           title="Members"
-          summary={`${view.candidates.length} matched`}
-          meta="Sample"
+          summary={run.branches.members === "skipped" ? "Skipped" : `${view.candidates.length} matched`}
         >
           <DetailList label="Searches" items={memberQueries} />
         </Step>
@@ -131,10 +130,7 @@ export default function FollowDiscovery() {
           <ul className="grid gap-1.5">
             {view.candidates.map((c) => (
               <li key={c._id} className="flex items-center justify-between gap-3 text-[13px]">
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate font-semibold">{c.member.displayName}</span>
-                  <SampleTag />
-                </span>
+                <span className="min-w-0 truncate font-semibold">{c.label}</span>
                 <CandidateStatus status={c.status} outcome={c.counterpart?.outcome} />
               </li>
             ))}
@@ -200,11 +196,10 @@ export default function FollowDiscovery() {
   );
 }
 
-/** Ways forward as the board lists them: each person once and each website once. */
+/** Ways forward as the board lists them: each member once and each website once. */
 function countWays(view: RunView) {
   const keys = view.options.filter((o) => !o.excluded).map((o) => {
-    const member = o.candidateId ? view.candidates.find((c) => c._id === o.candidateId)?.member.displayName : undefined;
-    if (member) return `member:${member}`;
+    if (o.candidateId) return `member:${o.candidateId}`;
     const opp = o.opportunityId ? view.opportunities.find((x) => x._id === o.opportunityId) : undefined;
     return opp ? `site:${hostOf(opp.url)}` : `option:${o._id}`;
   });
@@ -221,7 +216,7 @@ function useStageStatus(view: RunView) {
   };
 }
 
-function branchStatus(s: RunView["run"]["branches"]["public"]): Status {
+function branchStatus(s: RunView["run"]["branches"]["public" | "members"]): Status {
   if (s === "succeeded") return "done";
   if (s === "running") return "active";
   return s;

@@ -140,3 +140,39 @@ export function mostlyLatin(text: string): boolean {
   const latin = letters.filter((ch) => /\p{Script=Latin}/u.test(ch)).length;
   return latin / letters.length >= 0.7;
 }
+
+const PRIVATE_HOST = /^(localhost|.*\.local|.*\.internal|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[|::)/i;
+
+/**
+ * Check a webhook URL a member or their agent supplied. Returns null when Relay may call it, or the reason it may not.
+ * Relay sends it an authorization key, so it must be HTTPS, and it must not point at a private network.
+ */
+export function safeWebhookUrl(url: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(url.trim());
+  } catch {
+    return "The webhook is not a valid URL";
+  }
+  if (u.protocol !== "https:") return "The webhook must use https";
+  if (u.username || u.password) return "The webhook URL must not contain a username or password";
+  if (PRIVATE_HOST.test(u.hostname) || !u.hostname.includes(".")) return "The webhook must be a public address";
+  if (url.length > 2000) return "The webhook URL is too long";
+  return null;
+}
+
+const SENSITIVE_PATTERNS: [category: string, pattern: RegExp][] = [
+  ["health", /\b(diagnos\w*|therap(y|ist)|depress\w*|anxiety|cancer|chemo\w*|surgery|rehab|addiction|disorder|medication|pregnan\w*|miscarriage|fertility|ivf|disabilit\w*|chronic (pain|illness)|mental health|suicid\w*)\b/i],
+  ["money_trouble", /\b(debt|bankrupt\w*|evict\w*|foreclos\w*|overdue (rent|bills?)|can'?t (pay|afford) (rent|bills)|behind on (rent|payments)|payday loan|collections agency)\b/i],
+  ["relationships", /\b(divorce\w*|break-?up|custody|my (ex|affair)|cheat(ed|ing) on|marriage (trouble|counsel\w*)|dating (again|app)|estranged)\b/i],
+  ["housing", /\b(homeless\w*|evict\w*|couch.?surf\w*|lost my (apartment|home|housing)|shelter bed)\b/i],
+];
+
+/**
+ * A second check behind the model's own sensitivity flag: words that mark a card as about a private matter.
+ * Returns the category, or null. It catches plain wording only, so the model's flag stays the main signal.
+ */
+export function sensitiveTopic(text: string): string | null {
+  for (const [category, pattern] of SENSITIVE_PATTERNS) if (pattern.test(text)) return category;
+  return null;
+}

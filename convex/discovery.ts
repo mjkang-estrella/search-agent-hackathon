@@ -1,17 +1,17 @@
 // Run creation, stage progression, and client subscriptions.
 // The coordinator owns the stage order and calls bounded helpers. Each stage persists before dependents start.
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { ActionCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
-import { modelName, modelTask, newThread, recorded, ReplayMissingError, type Io } from "./agents";
+import { modelName, modelTask } from "./agents";
 import { telemFetch, telemSearch, type FetchResult, type SearchResult } from "./telem";
-import { counterpartCheck, requesterChecks, retrievalQueries, vectorRetrieve, type RetrievedMember } from "./matching";
+import { counterpartCheck, memberLabel, requesterChecks, retrievalQueries, vectorRetrieve, type RetrievedMember } from "./matching";
 import { cleanPostText, personExplanation } from "../lib/people";
 import { verifyConditions } from "./evidence";
-import { requireSession, sessionAccess } from "./sessions";
+import { requireMember, viewerDoc } from "./members";
 import {
   EMBEDDING_MODEL,
   vCondition,
@@ -42,122 +42,72 @@ const SOCIAL_PROVIDERS: Record<string, string> = {
 };
 const RUN_DEADLINE_MS = Number(process.env.RUN_DEADLINE_MS ?? 300_000);
 
+/** Searching what people post on social platforms is off unless the deployment turns it on. */
+function peopleSearchOn(): boolean {
+  return process.env.PEOPLE_SEARCH === "on";
+}
+
 // ---------- Public operations ----------
 
-export const startDiscovery = mutation({
-  args: {
-    sessionId: v.id("demoSessions"),
-    intentionId: v.id("intentions"),
-    revision: v.number(),
-    briefId: v.id("searchBriefs"),
-    mode: v.union(v.literal("live"), v.literal("replay")),
-  },
-  returns: v.id("runs"),
-  handler: async (ctx, args) => {
-    await requireSession(ctx, args.sessionId);
-    const intention = await ctx.db.get(args.intentionId);
-    if (!intention || intention.owner.kind !== "requester" || intention.owner.sessionId !== args.sessionId) {
-      throw new Error("Intention not found in this session");
-    }
-    if (intention.status !== "approved") throw new Error("Approve the intention and search brief before discovery");
-    if (intention.revision !== args.revision) throw new Error("This revision is stale. Review the latest revision.");
-    const brief = await ctx.db.get(args.briefId);
-    if (!brief || brief.intentionId !== intention._id || brief.revision !== intention.revision) {
-      throw new Error("The search brief belongs to a different revision");
-    }
+/** Runs older than this are marked failed, so a stuck action never leaves a search spinning. */
+const RUN_TIMEOUT_MS = RUN_DEADLINE_MS + 120_000;
 
-    let replayOf: Id<"runs"> | null = null;
-    let recordedAt: number | null = null;
-    if (args.mode === "replay") {
-      // Replay only a recording of this exact revision and brief. Never substitute silently.
-      const candidates = await ctx.db
-        .query("runs")
-        .withIndex("by_intention_revision", (q) => q.eq("intentionId", intention._id).eq("revision", intention.revision))
-        .order("desc")
-        .collect();
-      const source = candidates.find(
-        (r) => r.mode === "live" && r.briefId === brief._id && (r.status === "succeeded" || r.status === "partial"),
-      );
-      if (!source) throw new Error("No completed live run exists for this revision and brief. Run live first.");
-      replayOf = source._id;
-      recordedAt = source.startedAt;
-    }
-
-    return await createRun(ctx, { sessionId: args.sessionId, intention, briefId: brief._id, mode: args.mode, replayOf, recordedAt, variant: "full" });
-  },
-});
-
-
-export async function createRun(
-  ctx: MutationCtx,
-  args: {
-    sessionId: Id<"demoSessions">;
-    intention: Doc<"intentions">;
-    briefId: Id<"searchBriefs">;
-    mode: "live" | "replay";
-    replayOf: Id<"runs"> | null;
-    recordedAt: number | null;
-    variant: "full" | "members_only";
-  },
-): Promise<Id<"runs">> {
+export async function createRun(ctx: MutationCtx, args: { intention: Doc<"intentions">; briefId: Id<"searchBriefs"> }): Promise<Id<"runs">> {
+  const members = args.intention.audience === "network";
   const runId = await ctx.db.insert("runs", {
-    sessionId: args.sessionId,
+    userId: args.intention.userId,
     intentionId: args.intention._id,
     revision: args.intention.revision,
     briefId: args.briefId,
-    mode: args.mode,
-    variant: args.variant,
-    replayOf: args.replayOf,
-    recordedAt: args.recordedAt,
     stage: "created",
     status: "running",
-    branches: { public: args.variant === "members_only" ? "skipped" : "pending", members: "pending" },
+    // A private intention gets public options only. It never reaches member matching.
+    branches: { public: "pending", members: members ? "pending" : "skipped" },
     followUp: { status: "pending", question: null, affects: null, reason: null },
     model: modelName(),
     embeddingModel: EMBEDDING_MODEL,
     promptVersion: PROMPT_VERSION,
-    threadId: null,
     budget: { searchQueries: 0, fetchedPages: 0, modelCalls: 0 },
     error: null,
     startedAt: Date.now(),
     completedAt: null,
   });
   await ctx.scheduler.runAfter(0, internal.discovery.runPipeline, { runId });
+  await ctx.scheduler.runAfter(RUN_TIMEOUT_MS, internal.discovery.expireRun, { runId });
   return runId;
 }
 
-export const getDiscovery = query({
-  args: { sessionId: v.id("demoSessions"), runId: v.id("runs") },
-  handler: async (ctx, { sessionId, runId }) => {
-    if (!(await sessionAccess(ctx, sessionId))) return null;
+export const expireRun = internalMutation({
+  args: { runId: v.id("runs") },
+  handler: async (ctx, { runId }) => {
     const run = await ctx.db.get(runId);
-    if (!run || run.sessionId !== sessionId) return null;
+    if (run?.status !== "running") return;
+    await ctx.db.patch(runId, { status: "failed", error: "The search took too long and was stopped", completedAt: Date.now() });
+  },
+});
+
+export const getDiscovery = query({
+  args: { runId: v.id("runs") },
+  handler: async (ctx, { runId }) => {
+    const viewer = await viewerDoc(ctx);
+    const run = await ctx.db.get(runId);
+    if (!viewer || !run || run.userId !== viewer._id) return null;
     const intention = await ctx.db.get(run.intentionId);
     const brief = await ctx.db.get(run.briefId);
-    const [events, hypotheses, sources, opportunities, candidates, options, intros] = await Promise.all([
+    const [events, hypotheses, sources, opportunities, candidates, options] = await Promise.all([
       ctx.db.query("runEvents").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
       ctx.db.query("hypotheses").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
       ctx.db.query("sources").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
       ctx.db.query("opportunities").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
       ctx.db.query("candidates").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
       ctx.db.query("options").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
-      ctx.db.query("introductions").withIndex("by_session", (q) => q.eq("sessionId", sessionId)).collect(),
     ]);
     // The board lists public posts next to the ways, so the run page counts them the same way.
     const publicPosts = (await ctx.db.query("people").withIndex("by_run", (q) => q.eq("runId", runId)).take(200)).length;
-    const memberNames = new Map<Id<"members">, { displayName: string; key: string }>();
-    for (const c of candidates) {
-      const m = await ctx.db.get(c.memberId);
-      if (m) memberNames.set(m._id, { displayName: m.displayName, key: m.key });
-    }
     return {
       run: {
         _id: run._id,
-        mode: run.mode,
-        variant: run.variant ?? "full",
         briefId: run.briefId,
-        replayOf: run.replayOf,
-        recordedAt: run.recordedAt,
         stage: run.stage,
         status: run.status,
         branches: run.branches,
@@ -176,7 +126,8 @@ export const getDiscovery = query({
       intention: intention && {
         _id: intention._id,
         title: intention.card.title,
-        memoryId: intention.memorySourceId,
+        memoryId: intention.memoryId,
+        audience: intention.audience,
         card: intention.card, // the owner is viewing their own run
       },
       publicPosts,
@@ -185,11 +136,10 @@ export const getDiscovery = query({
       hypotheses,
       sources: sources.map(({ content, ...s }) => ({ ...s, hasContent: !!content })),
       opportunities,
+      // The other member stays unnamed. Their identity is shared only after both accept a proposal.
       candidates: candidates.map((c) => ({
         _id: c._id,
-        intentionId: c.intentionId,
-        member: memberNames.get(c.memberId) ?? { displayName: "Unknown", key: "" },
-        synthetic: true as const,
+        label: memberLabel(c.networkCard),
         retrievedBy: c.retrievedBy,
         similarity: c.similarity,
         networkCard: c.networkCard,
@@ -199,37 +149,32 @@ export const getDiscovery = query({
         rejectionReason: c.rejectionReason,
       })),
       options: options.sort((a, b) => a.rank - b.rank),
-      introductions: intros
-        .filter((i) => i.runId === runId)
-        .map((i) => ({ _id: i._id, optionId: i.optionId, state: i.state })),
     };
   },
 });
 
-export const listSessionRuns = query({
-  args: { sessionId: v.id("demoSessions") },
-  handler: async (ctx, { sessionId }) => {
-    if (!(await sessionAccess(ctx, sessionId))) return [];
-    const runs = await ctx.db.query("runs").withIndex("by_session", (q) => q.eq("sessionId", sessionId)).order("desc").take(20);
-    return runs.map((r) => ({ _id: r._id, intentionId: r.intentionId, mode: r.mode, status: r.status, stage: r.stage, startedAt: r.startedAt }));
-  },
+/** Optional parts of search the deployment has turned on, so the page shows only controls that work. */
+export const features = query({
+  args: {},
+  handler: async () => ({ peopleSearch: peopleSearchOn() }),
 });
 
 const vMoreTarget = v.union(v.literal("people"), v.literal("places"));
 
-/** Continue a finished search without replacing its results or introductions. */
+/** Continue a finished search without replacing its results. */
 export const findMore = mutation({
-  args: { sessionId: v.id("demoSessions"), runId: v.id("runs"), target: vMoreTarget },
+  args: { runId: v.id("runs"), target: vMoreTarget },
   returns: v.null(),
-  handler: async (ctx, { sessionId, runId, target }) => {
-    await requireSession(ctx, sessionId);
+  handler: async (ctx, { runId, target }) => {
+    const member = await requireMember(ctx);
     const run = await ctx.db.get(runId);
-    if (!run || run.sessionId !== sessionId) throw new Error("Search not found in this board");
+    if (!run || run.userId !== member._id) throw new ConvexError("Search not found");
+    if (target === "people" && !peopleSearchOn()) throw new ConvexError("People search is turned off");
     const intention = await ctx.db.get(run.intentionId);
-    if (!intention || intention.owner.kind !== "requester" || intention.owner.sessionId !== sessionId || intention.revision !== run.revision || intention.status !== "approved") {
-      throw new Error("This intention has changed. Open its latest search.");
+    if (!intention || intention.userId !== member._id || intention.revision !== run.revision || intention.status !== "approved") {
+      throw new ConvexError("This intention has changed. Open its latest search.");
     }
-    if (run.status === "running") throw new Error("The first search is still running");
+    if (run.status === "running") throw new ConvexError("The first search is still running");
     // The transaction prevents double clicks and concurrent tabs from scheduling duplicate searches.
     if (run.more?.status === "running") return null;
     const attempt = (run.more?.attempt ?? 0) + 1;
@@ -295,8 +240,8 @@ export const runMore = internalAction({
     const { run, intention, brief, plan }: RunContext = await ctx.runQuery(internal.discovery.loadRunContext, { runId });
     if (run.more?.attempt !== attempt || run.more.status !== "running") return null;
     const c: Ctx = {
-      ctx, runId, io: { mode: "live", runId, keyPrefix: `more:${attempt}:` }, threadId: null,
-      budget: { ...run.budget }, partial: false, startedAt: Date.now(), variant: "full",
+      ctx, runId,
+      budget: { ...run.budget }, partial: false, startedAt: Date.now(), members: false,
     };
     let added = 0;
     let error: string | null = null;
@@ -306,8 +251,8 @@ export const runMore = internalAction({
         ...brief.initialQueries, ...(plan.peopleQueries ?? []),
         ...before.people.map((p) => p.query), ...before.sources.flatMap((s) => s.hits.map((h) => h.query)),
       ]);
-      const proposal = await task(c, "discovery", `Plan more ${target}`, () => modelTask(ctx, c.io, {
-        key: "more_queries", agent: "requester", threadId: null,
+      const proposal = await task(c, "discovery", `Plan more ${target}`, () => modelTask(ctx, {
+        key: "more_queries", agent: "requester",
         schema: z.object({ queries: z.array(z.string()).min(1).max(3) }),
         prompt: `Find additional ${target === "people" ? "public posts by relevant people on social platforms" : "places, resources, or opportunities someone can act on"} for this intention.
 Aim: ${intention.card.aim}
@@ -353,19 +298,6 @@ Return up to 3 new search queries. Do not include these blocked terms: ${brief.b
 
 // ---------- Recording ----------
 
-export const recordCall = internalMutation({
-  args: { runId: v.id("runs"), key: v.string(), response: v.any(), durationMs: v.number() },
-  handler: async (ctx, args) => {
-    await ctx.db.insert("callLog", { ...args, at: Date.now() });
-  },
-});
-
-export const getRecordedCall = internalQuery({
-  args: { runId: v.id("runs"), key: v.string() },
-  handler: async (ctx, { runId, key }) =>
-    ctx.db.query("callLog").withIndex("by_run_key", (q) => q.eq("runId", runId).eq("key", key)).first(),
-});
-
 // ---------- Pipeline persistence helpers ----------
 
 export const loadRunContext = internalQuery({
@@ -389,7 +321,6 @@ export const patchRun = internalMutation({
     status: v.optional(v.union(v.literal("running"), v.literal("succeeded"), v.literal("partial"), v.literal("failed"))),
     branches: v.optional(v.any()),
     followUp: v.optional(v.any()),
-    threadId: v.optional(v.string()),
     budget: v.optional(v.object({ searchQueries: v.number(), fetchedPages: v.number(), modelCalls: v.number() })),
     error: v.optional(v.string()),
     completedAt: v.optional(v.number()),
@@ -490,7 +421,7 @@ export const insertCandidates = internalMutation({
     rows: v.array(
       v.object({
         intentionId: v.id("intentions"),
-        memberId: v.id("members"),
+        userId: v.id("users"),
         retrievedBy: v.array(v.string()),
         similarity: v.number(),
         networkCard: vNetworkCard,
@@ -516,7 +447,7 @@ export const patchCandidate = internalMutation({
     counterpart: v.optional(v.object({ outcome: vCounterpartOutcome, sharedNote: v.string(), questions: v.array(v.string()) })),
     status: v.optional(v.union(v.literal("retrieved"), v.literal("shortlisted"), v.literal("checked"), v.literal("rejected"))),
     rejectionReason: v.optional(v.union(v.string(), v.null())),
-    privateNote: v.optional(v.object({ reasonForMember: v.string(), threadId: v.string() })),
+    privateNote: v.optional(v.object({ reasonForMember: v.string() })),
   },
   handler: async (ctx, { candidateId, privateNote, ...patch }) => {
     const clean = Object.fromEntries(Object.entries(patch).filter(([, val]) => val !== undefined));
@@ -566,19 +497,6 @@ export const insertPeople = internalMutation({
   },
 });
 
-export const candidateNames = internalQuery({
-  args: { runId: v.id("runs") },
-  handler: async (ctx, { runId }): Promise<[Id<"candidates">, string][]> => {
-    const rows = await ctx.db.query("candidates").withIndex("by_run", (q) => q.eq("runId", runId)).collect();
-    const out: [Id<"candidates">, string][] = [];
-    for (const r of rows) {
-      const m = await ctx.db.get(r.memberId);
-      if (m) out.push([r._id, m.displayName]);
-    }
-    return out;
-  },
-});
-
 export const replaceOpportunityConditions = internalMutation({
   args: { opportunityId: v.id("opportunities"), conditions: v.array(vCondition) },
   handler: async (ctx, { opportunityId, conditions }) => ctx.db.patch(opportunityId, { conditions }),
@@ -623,13 +541,11 @@ type RunContext = { run: Doc<"runs">; intention: Doc<"intentions">; brief: Doc<"
 
 type Ctx = {
   ctx: ActionCtx;
-  io: Io;
   runId: Id<"runs">;
-  threadId: string | null;
   budget: { searchQueries: number; fetchedPages: number; modelCalls: number };
   partial: boolean;
   startedAt: number;
-  variant: "full" | "members_only";
+  members: boolean; // false for a private intention: public options only
 };
 
 async function event(
@@ -680,15 +596,8 @@ export const runPipeline = internalAction({
   args: { runId: v.id("runs") },
   handler: async (ctx, { runId }): Promise<void> => {
     const { run, intention, brief, plan }: RunContext = await ctx.runQuery(internal.discovery.loadRunContext, { runId });
-    const io: Io = run.mode === "replay" ? { mode: "replay", runId, sourceRunId: run.replayOf! } : { mode: "live", runId };
-    const threadId = io.mode === "live" ? await newThread(ctx, `Discovery: ${intention.card.title}`) : null;
-    if (threadId) await ctx.runMutation(internal.discovery.patchRun, { runId, threadId });
-    const c: Ctx = { ctx, io, runId, threadId, budget: { searchQueries: 0, fetchedPages: 0, modelCalls: 0 }, partial: false, startedAt: Date.now(), variant: run.variant ?? "full" };
-    if (io.mode === "replay") {
-      await event(c, "created", "decision", "info", "Replaying a recorded live run. No new Telem or model calls are made.", {
-        detail: { replayOf: run.replayOf, recordedAt: run.recordedAt },
-      });
-    }
+    if (run.status !== "running") return;
+    const c: Ctx = { ctx, runId, budget: { searchQueries: 0, fetchedPages: 0, modelCalls: 0 }, partial: false, startedAt: Date.now(), members: intention.audience === "network" };
 
     try {
       await pipeline(c, intention, brief, plan);
@@ -697,8 +606,10 @@ export const runPipeline = internalAction({
       await event(c, "complete", "stage", c.partial ? "partial" : "succeeded", c.partial ? "Complete with partial results" : "Complete", {
         durationMs: Date.now() - c.startedAt,
       });
+      // The matchmaker turns members who passed both checks into proposals.
+      if (c.members) await ctx.runMutation(internal.matchmaker.proposeFromRun, { runId });
     } catch (e) {
-      const message = e instanceof ReplayMissingError ? `Replay stopped: ${e.message}` : (e as Error).message;
+      const message = (e as Error).message;
       await ctx.runMutation(internal.discovery.patchRun, { runId, status: "failed", error: message, budget: c.budget, completedAt: Date.now() });
       await event(c, "complete", "stage", "failed", "Run failed", { error: message });
     }
@@ -728,32 +639,26 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
 
   // 2. Discovery. Public search and member retrieval run concurrently.
   await setStage(c, "discovery");
-  const membersOnly = c.variant === "members_only";
-  await c.ctx.runMutation(internal.discovery.patchRun, { runId: c.runId, branches: { public: membersOnly ? "skipped" : "running", members: "running" } });
-  if (membersOnly) await event(c, "discovery", "decision", "skipped", "Public discovery skipped: members-only evaluation variant");
-  const peopleQueries = membersOnly ? [] : (plan.peopleQueries ?? []).filter((q) => !guardQuery(q, brief.blockedTerms)).slice(0, 2);
-  const [pub, mem, ppl] = await Promise.allSettled([
-    membersOnly
-      ? Promise.resolve({ partial: false, revealed: [] as Revealed[] })
-      : publicBranch(c, "initial", brief.initialQueries.slice(0, LIMITS.initialQueries), brief.blockedTerms, card.title),
-    memberBranch(c, intention, plan.capabilities),
+  await c.ctx.runMutation(internal.discovery.patchRun, { runId: c.runId, branches: { public: "running", members: c.members ? "running" : "skipped" } });
+  if (!c.members) await event(c, "discovery", "decision", "skipped", "Member matching skipped: this intention is private, so it gets public options only");
+  const peopleQueries = peopleSearchOn() ? plan.peopleQueries.filter((q) => !guardQuery(q, brief.blockedTerms)).slice(0, 2) : [];
+  const [pub, mem] = await Promise.allSettled([
+    publicBranch(c, "initial", brief.initialQueries.slice(0, LIMITS.initialQueries), brief.blockedTerms, card.title),
+    c.members ? memberBranch(c, intention, plan.capabilities) : Promise.resolve([] as RetrievedMember[]),
     peopleQueries.length ? peopleBranch(c, peopleQueries, `${card.aim} ${card.blocker ?? ""}`, intention.kind === "offer") : Promise.resolve(0),
   ]);
-  if (ppl.status === "rejected" && ppl.reason instanceof ReplayMissingError) throw ppl.reason;
   const branches = {
-    public: membersOnly ? "skipped" : pub.status === "fulfilled" ? (pub.value.partial ? "partial" : "succeeded") : "failed",
-    members: mem.status === "fulfilled" ? "succeeded" : "failed",
+    public: pub.status === "fulfilled" ? (pub.value.partial ? "partial" : "succeeded") : "failed",
+    members: !c.members ? "skipped" : mem.status === "fulfilled" ? "succeeded" : "failed",
   };
-  if ((branches.public !== "succeeded" && branches.public !== "skipped") || branches.members !== "succeeded") c.partial = true;
+  if (branches.public !== "succeeded" || branches.members === "failed") c.partial = true;
   await c.ctx.runMutation(internal.discovery.patchRun, { runId: c.runId, branches });
   if (pub.status === "rejected") await event(c, "discovery", "telem_search", "failed", "Public discovery failed. Member results continue.", { error: String(pub.reason?.message ?? pub.reason) });
   if (mem.status === "rejected") await event(c, "discovery", "retrieval", "failed", "Member retrieval failed. Public results continue.", { error: String(mem.reason?.message ?? mem.reason) });
-  if (pub.status === "rejected" && pub.reason instanceof ReplayMissingError) throw pub.reason;
-  if (mem.status === "rejected" && mem.reason instanceof ReplayMissingError) throw mem.reason;
 
   let members: RetrievedMember[] = mem.status === "fulfilled" ? mem.value : [];
   const revealed = pub.status === "fulfilled" ? pub.value.revealed : [];
-  if (revealed.length && mem.status === "fulfilled") {
+  if (revealed.length && c.members && mem.status === "fulfilled") {
     await c.ctx.runMutation(internal.discovery.insertHypotheses, {
       runId: c.runId,
       rows: revealed.map((r) => ({
@@ -767,18 +672,18 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
       });
     }
     const extra = await vectorRetrieve(
-      c.ctx, c.io, "retrieval:revealed",
+      c.ctx, intention.userId,
       revealed.map((r) => ({ label: `source capability: ${r.capability}`, text: r.memberQuery, fields: ["aim", "contribution", "blocker"] })),
     );
     members = mergeMembers(members, extra);
     await event(c, "discovery", "retrieval", "succeeded", `Retrieved again with ${revealed.length} source-derived ${revealed.length === 1 ? "capability" : "capabilities"}`, {
-      detail: { top: extra.slice(0, 5).map((m) => ({ name: m.displayName, similarity: m.similarity, by: m.retrievedBy })) },
+      detail: { top: extra.slice(0, 5).map((m) => ({ name: m.label, similarity: m.similarity, by: m.retrievedBy })) },
     });
   }
   const kept = members.filter((m) => m.retrievedBy.length > 0).slice(0, LIMITS.candidates);
   const candidateIds = await c.ctx.runMutation(internal.discovery.insertCandidates, {
     runId: c.runId,
-    rows: kept.map((m) => ({ intentionId: m.intentionId, memberId: m.memberId, retrievedBy: m.retrievedBy, similarity: m.similarity, networkCard: m.networkCard })),
+    rows: kept.map((m) => ({ intentionId: m.intentionId, userId: m.userId, retrievedBy: m.retrievedBy, similarity: m.similarity, networkCard: m.networkCard })),
   });
 
   // 3. Compatibility checks: requester side in one batch, then isolated counterpart checks.
@@ -787,7 +692,7 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
   const checks = shortlist.length
     ? await task(c, "compatibility_checks", `Requester check of ${shortlist.length} candidates (network-approved fields only)`, async () => {
         const started = Date.now();
-        const value = await requesterChecks(c.ctx, c.io, c.threadId, card, shortlist.map((s) => ({ alias: s.alias, card: s.member.networkCard })), intention.kind === "offer");
+        const value = await requesterChecks(c.ctx, card, shortlist.map((s) => ({ alias: s.alias, card: s.member.networkCard })), intention.kind === "offer");
         return { value, durationMs: Date.now() - started };
       })
     : [];
@@ -818,9 +723,9 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
   await Promise.all(
     toCheck.map(async (s) => {
       try {
-        const result = await task(c, "compatibility_checks", `Counterpart check for ${s.member.displayName} (synthetic), in a separate thread`, async () => {
+        const result = await task(c, "compatibility_checks", `Counterpart check for ${s.member.label}, with that member's private constraints`, async () => {
           const started = Date.now();
-          const value = await counterpartCheck(c.ctx, c.io, { key: s.member.memberKey, memberIntentionId: s.member.intentionId, requesterCard: requesterNetworkCard, publicContext: null });
+          const value = await counterpartCheck(c.ctx, { memberIntentionId: s.member.intentionId, requesterCard: requesterNetworkCard });
           return { value, durationMs: Date.now() - started };
         });
         await c.ctx.runMutation(internal.discovery.patchCandidate, {
@@ -828,10 +733,9 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
           counterpart: { outcome: result.outcome, sharedNote: result.sharedNote, questions: result.questions },
           status: result.outcome === "decline" ? "rejected" : "checked",
           rejectionReason: result.outcome === "decline" ? `The member's agent declined: ${result.sharedNote}` : null,
-          privateNote: { reasonForMember: result.reasonForMember, threadId: result.threadId },
+          privateNote: { reasonForMember: result.reasonForMember },
         });
-      } catch (e) {
-        if (e instanceof ReplayMissingError) throw e;
+      } catch {
         c.partial = true;
       }
     }),
@@ -863,9 +767,7 @@ async function peopleBranch(c: Ctx, queries: string[], intentText: string, offer
   c.budget.searchQueries += queries.length;
   let result: SearchResult;
   try {
-    ({ value: result } = await recorded(c.ctx, c.io, "telem:people", () =>
-      telemSearch(queries, { providers: Object.keys(SOCIAL_PROVIDERS), tier: "max", numResults: 4, deadlineMs: 40_000 }),
-    ));
+    result = await telemSearch(queries, { providers: Object.keys(SOCIAL_PROVIDERS), tier: "max", numResults: 4, deadlineMs: 40_000 });
   } catch (e) {
     await event(c, "discovery", "telem_search", "failed", "People search on social platforms failed", { error: (e as Error).message, detail: { queries } });
     throw e;
@@ -891,10 +793,9 @@ async function peopleBranch(c: Ctx, queries: string[], intentText: string, offer
   if (pool.length) {
     try {
       picked = await task(c, "discovery", `Pick relevant people from ${pool.length} posts`, () =>
-        modelTask(c.ctx, c.io, {
+        modelTask(c.ctx, {
           key: "people_pick",
           agent: "requester",
-          threadId: c.threadId,
           schema: zPeoplePick,
           prompt: `The person wants: ${intentText}
 ${offer
@@ -905,8 +806,7 @@ ${pool.map((h, i) => `<post index="${i}" author="${clean(h.author)}">${clean(h.t
         }),
       );
     } catch (e) {
-      if (e instanceof ReplayMissingError) throw e;
-      // Without the pick, show the top posts per platform rather than none.
+        // Without the pick, show the top posts per platform rather than none.
       picked = { picks: pool.slice(0, 5).map((_, index) => ({ index, reason: null })) };
     }
   }
@@ -952,12 +852,12 @@ function mergeMembers(a: RetrievedMember[], b: RetrievedMember[]): RetrievedMemb
 async function memberBranch(c: Ctx, intention: Doc<"intentions">, capabilities: Doc<"solutionPlans">["capabilities"]) {
   const queries = retrievalQueries(intention.card, capabilities);
   const started = Date.now();
-  const found = await vectorRetrieve(c.ctx, c.io, "retrieval:initial", queries);
+  const found = await vectorRetrieve(c.ctx, intention.userId, queries);
   await event(c, "discovery", "retrieval", "succeeded", `Searched approved member intentions with ${queries.length} queries`, {
     durationMs: Date.now() - started,
     detail: {
       queries: queries.map((q) => ({ label: q.label, text: q.text, fields: q.fields })),
-      top: found.slice(0, 8).map((m) => ({ name: m.displayName, similarity: m.similarity, by: m.retrievedBy })),
+      top: found.slice(0, 8).map((m) => ({ name: m.label, similarity: m.similarity, by: m.retrievedBy })),
     },
   });
   return found;
@@ -987,7 +887,7 @@ async function publicBranch(
   c.budget.searchQueries += queries.length;
   let search: SearchResult;
   try {
-    ({ value: search } = await recorded(c.ctx, c.io, `telem:search:${round}`, () => telemSearch(queries)));
+    search = await telemSearch(queries);
   } catch (e) {
     await event(c, stage, "telem_search", "failed", `Telem search (${round}) failed`, { error: (e as Error).message, detail: { queries } });
     throw e;
@@ -1022,9 +922,8 @@ async function publicBranch(
   c.budget.fetchedPages += picked.length;
   let fetched: FetchResult | null = null;
   try {
-    ({ value: fetched } = await recorded(c.ctx, c.io, `telem:fetch:${round}`, () => telemFetch(picked.map((p) => p.url))));
+    fetched = await telemFetch(picked.map((p) => p.url));
   } catch (e) {
-    if (e instanceof ReplayMissingError) throw e;
     await event(c, stage, "telem_fetch", "failed", "Telem fetch failed. Search results remain unverified leads.", { error: (e as Error).message });
   }
   let partial = failedRuns.length > 0 || !fetched;
@@ -1063,10 +962,9 @@ async function publicBranch(
 
   // Extract cited conditions from the pages.
   const facts = await task(c, stage, `Extract conditions from ${picked.length} sources (${round})`, () =>
-    modelTask(c.ctx, c.io, {
+    modelTask(c.ctx, {
       key: `facts:${round}`,
       agent: "requester",
-      threadId: c.threadId,
       schema: zSourceFacts,
       prompt: `For each source, decide whether it is an opportunity someone could act on toward this intention: "${intentionTitle}".
 Encyclopedia entries, dictionary pages, and general explainers are not opportunities.
@@ -1108,7 +1006,6 @@ async function followUp(c: Ctx, brief: Doc<"searchBriefs">, intention: Doc<"inte
     await c.ctx.runMutation(internal.discovery.patchRun, { runId: c.runId, followUp: { status: "skipped", question: null, affects: null, reason } });
     await event(c, "followup_decision", "decision", "skipped", `Follow-up search skipped: ${reason}`);
   };
-  if (c.variant === "members_only") return skip("members-only evaluation variant");
   if (!brief.allowExpansion) return skip("the approved brief does not allow follow-up queries");
   if (Date.now() - c.startedAt > RUN_DEADLINE_MS * 0.6) return skip("the run is close to its deadline");
 
@@ -1127,10 +1024,9 @@ async function followUp(c: Ctx, brief: Doc<"searchBriefs">, intention: Doc<"inte
     o.conditions.filter((x) => x.status !== "confirmed").map((x) => `o${i + 1} ${x.label}: ${x.value ?? "not stated"} (${x.status})`),
   );
   const decision = await task(c, "followup_decision", "Decide whether public evidence can resolve an open question", () =>
-    modelTask(c.ctx, c.io, {
+    modelTask(c.ctx, {
       key: "followup_decision",
       agent: "requester",
-      threadId: c.threadId,
       schema: zFollowUpDecision,
       prompt: `Decide whether one more public web search is worth running.
 Run it only if a specific unresolved question exists, public evidence could answer it, and the answer could change which option you would recommend. Examples: whether a promising public project accepts outside contributions, or whether an open process exists for the request.
@@ -1167,7 +1063,6 @@ If you run it, write at most 4 queries. Use these approved topics, generic words
       followUp: { status: "succeeded", question: decision.question, affects: decision.affects, reason: decision.reason },
     });
   } catch (e) {
-    if (e instanceof ReplayMissingError) throw e;
     c.partial = true;
     await c.ctx.runMutation(internal.discovery.patchRun, {
       runId: c.runId,
@@ -1203,25 +1098,22 @@ async function rankStage(c: Ctx, intention: Doc<"intentions">, newOpportunities?
   const card = intention.card;
   const live = snap.candidates.filter((m) => m.status === "checked" || m.status === "shortlisted");
   const oppAlias = snap.opportunities.map((o, i) => ({ alias: `o${i + 1}`, o }));
-  // Synthetic display names are part of each member's approved network card.
-  const memberNames: Map<Id<"candidates">, string> = new Map(await c.ctx.runQuery(internal.discovery.candidateNames, { runId: c.runId }));
   const candAlias = live.map((m, i) => ({ alias: `c${i + 1}`, m }));
   if (!oppAlias.length && !candAlias.length) {
     await event(c, "ranking", "decision", "info", "No public opportunity or member passed the checks. No options to rank.");
     return;
   }
   const ranking = await task(c, "ranking", `Rank ${oppAlias.length} public opportunities and ${candAlias.length} members`, () =>
-    modelTask(c.ctx, c.io, {
+    modelTask(c.ctx, {
       key: "ranking",
       agent: "requester",
-      threadId: c.threadId,
       schema: zRanking,
       prompt: `Produce ways forward for this intention. Use these kinds:
 - public: a public opportunity alone.
 - member: an introduction to a member alone.
 - combined: a member and a public opportunity together, when the pair could use the public resource to fulfill the intention (for example to perform at it, contribute to it, apply to it, or learn through it). Do not invent a shared venue or event, and skip combined options when no public resource helps the pair.
 Judge members by complementarity: a member fits when the requester's contribution meets the member's need, the member's contribution meets the requester's need, or both share the same aim. Who starts the collaboration does not matter.
-Write titles, summaries, evidence, questions, and next steps in plain words. Refer to members by the name given in parentheses and to public opportunities by their name. Never write aliases such as c1 or o2, or bracketed status tags. Put aliases only in candidateId and opportunityId. Titles are at most 6 words, in sentence case, and start with a verb. why is at most 12 words.
+Write titles, summaries, evidence, questions, and next steps in plain words. Members are unnamed. Refer to one as "a member" plus what they do, for example "a member who composes", and to public opportunities by their name. Never write aliases such as c1 or o2, or bracketed status tags. Put aliases only in candidateId and opportunityId. Titles are at most 6 words, in sentence case, and start with a verb. why is at most 12 words.
 Check every requester hard constraint as meets, conflicts, or unknown. Only conditions marked confirmed come from a page quote. Unverified conditions came from snippets or unconfirmed text, so treat them as unknown. A page never shows a person's willingness to connect. Ask a question for each missing hard fact. Return at most 6 options, best first. Omit options that clearly conflict with a hard constraint.
 
 ${intention.kind === "offer" ? "This intention is an OFFER: the requester wants to give this help. Good public options are places where people ask for it, such as request boards, gig listings, or community posts. A business that sells the same service is a competitor, not an option: leave it out and do not combine it with a member.\n\n" : ""}Requester intention:
@@ -1236,8 +1128,8 @@ Private constraints (owner only): ${card.privateConstraints.map((x) => `${x.labe
 Public opportunities:
 ${oppAlias.map(({ alias, o }) => `${alias}. ${o.title} <${o.url}> page ${o.fetched ? "read" : "NOT read"}. Route: ${o.participationRoute ?? "unknown"}\n  Conditions: ${o.conditions.map((x) => `${x.label}=${x.value ?? "unknown"} [${x.status}]`).join("; ") || "none"}`).join("\n") || "none"}
 
-Members (synthetic, approved network fields):
-${candAlias.map(({ alias, m }) => `${alias} (${memberNames.get(m._id) ?? "a member"}). ${m.networkCard.title}. Aim: ${m.networkCard.aim}. Offers: ${m.networkCard.contributions.join("; ")}. Timing: ${m.networkCard.timing ?? "unknown"}. Hard: ${m.networkCard.hardConstraints.map((x) => `${x.label}: ${x.value ?? "unknown"}`).join("; ") || "none"}.
+Members (unnamed, fields their owners share with the network):
+${candAlias.map(({ alias, m }) => `${alias}. ${m.networkCard.title}. Aim: ${m.networkCard.aim}. Offers: ${m.networkCard.contributions.join("; ")}. Timing: ${m.networkCard.timing ?? "unknown"}. Hard: ${m.networkCard.hardConstraints.map((x) => `${x.label}: ${x.value ?? "unknown"}`).join("; ") || "none"}.
   Counterpart agent: ${m.counterpart ? `${m.counterpart.outcome}. "${m.counterpart.sharedNote}" Questions: ${m.counterpart.questions.join("; ") || "none"}` : "not checked"}`).join("\n") || "none"}`,
     }),
   );

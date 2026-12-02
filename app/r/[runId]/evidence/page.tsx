@@ -1,53 +1,27 @@
 "use client";
 
-import { useMutation } from "convex/react";
-import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { toast } from "sonner";
-import { ExternalLink, RotateCcw } from "lucide-react";
-import { api } from "@/convex/_generated/api";
+import { ExternalLink } from "lucide-react";
 import { Panel } from "@/components/shell";
 import { Postmark, UnknownTag } from "@/components/stamps";
-import { EvaluationPanel } from "@/components/evaluation-panel";
-import { useSessionId } from "@/components/providers";
 import { useRun } from "@/components/run-context";
-import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { ago, clockTime, errorText, hostOf, seconds } from "@/lib/format";
+import { clockTime, hostOf, seconds } from "@/lib/format";
 
-export default function EvidenceAndEvaluation() {
+/** The record of one search: what it used, every public condition with its quote, and every source. */
+export default function Evidence() {
   const view = useRun();
-  const sessionId = useSessionId();
-  const router = useRouter();
-  const start = useMutation(api.discovery.startDiscovery);
-  const [busy, setBusy] = useState(false);
   const r = view.run;
   const interactionIds = view.events
     .filter((e) => e.kind === "telem_search" && e.detail)
     .map((e) => (e.detail as { interactionId?: string | null }).interactionId)
     .filter(Boolean);
-  const canReplay = r.mode === "live" && (r.status === "succeeded" || r.status === "partial") && !r.stale && r.variant === "full";
-
-  async function replay() {
-    if (!sessionId || !view.intention) return;
-    setBusy(true);
-    try {
-      const runId = await start({ sessionId, intentionId: view.intention._id, revision: r.revision, briefId: r.briefId, mode: "replay" });
-      router.push(`/r/${runId}`);
-    } catch (e) {
-      toast.error(errorText(e));
-      setBusy(false);
-    }
-  }
 
   return (
     <div className="flex flex-col gap-5">
       <div className="grid gap-5 xl:grid-cols-[360px_minmax(0,1fr)]">
         <Panel className="self-start p-5">
-          <h2 className="mb-3 text-[15px] font-bold">Run record</h2>
+          <h2 className="mb-3 text-[15px] font-bold">Search record</h2>
           <dl className="grid grid-cols-[120px_1fr] gap-x-3 gap-y-1.5 text-[13px]">
-            <dt className="text-muted-foreground">Mode</dt>
-            <dd className="font-semibold">{r.mode === "live" ? "Live" : `Replay of a run recorded ${ago(r.recordedAt ?? r.startedAt)}`}</dd>
             <dt className="text-muted-foreground">Started</dt>
             <dd>
               {new Date(r.startedAt).toLocaleDateString()} {clockTime(r.startedAt)}
@@ -67,14 +41,6 @@ export default function EvidenceAndEvaluation() {
             <dt className="text-muted-foreground">Telem calls</dt>
             <dd className="break-all text-xs">{interactionIds.length ? interactionIds.join(", ") : "None"}</dd>
           </dl>
-          <div className="mt-4 flex flex-wrap gap-2 border-t border-[var(--line)] pt-4">
-            {canReplay ? (
-              <Button variant="outline" disabled={busy} onClick={replay}>
-                <RotateCcw data-icon="inline-start" /> Replay this run
-              </Button>
-            ) : null}
-          </div>
-          <p className="mt-2 text-xs text-muted-foreground">Replay reuses saved Telem responses and model outputs for this exact revision and brief. It never runs silently in place of a live search.</p>
         </Panel>
 
         <Panel className="min-w-0">
@@ -179,8 +145,6 @@ export default function EvidenceAndEvaluation() {
           </table>
         </div>
       </Panel>
-
-      <EvaluationPanel />
 
     </div>
   );

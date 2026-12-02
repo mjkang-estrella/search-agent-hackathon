@@ -33,3 +33,22 @@ export function ago(at: number, now = Date.now()): string {
 export function clockTime(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
+
+/** "Dec 2", with the year when it is not this year. */
+export function shortDate(at: number, now = Date.now()): string {
+  const date = new Date(at);
+  const sameYear = date.getFullYear() === new Date(now).getFullYear();
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
+}
+
+/** "Dec 2, 3:04 PM". */
+export function dateTime(at: number, now = Date.now()): string {
+  return `${shortDate(at, now)}, ${clockTime(at)}`;
+}
+
+/** The token in a pasted invite link, or the pasted text itself when it is already a token. */
+export function inviteToken(input: string): string {
+  const text = input.trim();
+  const fromLink = text.match(/\/join\/([^/?#\s]+)/);
+  return fromLink ? decodeURIComponent(fromLink[1]) : text;
+}

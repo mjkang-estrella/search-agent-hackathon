@@ -4,7 +4,7 @@ export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "Relay",
     short_name: "Relay",
-    description: "Find people and places that can help with what you have in mind.",
+    description: "Introductions between members, found by their agents. Invite-only.",
     start_url: "/",
     display: "standalone",
     background_color: "#fcfaf8",

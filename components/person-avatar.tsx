@@ -5,16 +5,17 @@ import { UserRound } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
 
-export function PersonAvatar({ src, name, sample = false, large = false }: { src: string | null; name: string; sample?: boolean; large?: boolean }) {
-  return <Portrait key={src} src={src} name={name} sample={sample} large={large} />;
+/** The author of a public post: their picture when the source gave one, otherwise a plain figure. */
+export function PersonAvatar({ src, name, large = false }: { src: string | null; name: string; large?: boolean }) {
+  return <Portrait key={src} src={src} name={name} large={large} />;
 }
 
-function Portrait({ src, name, sample, large }: { src: string | null; name: string; sample: boolean; large: boolean }) {
+function Portrait({ src, name, large }: { src: string | null; name: string; large: boolean }) {
   const [failed, setFailed] = useState(false);
   const pixels = large ? 56 : 44;
   return (
     <span
-      title={sample ? `AI-generated portrait for ${name}, a fictional sample member` : name}
+      title={name}
       className={cn("relative flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-[var(--relay-lavender)] text-[var(--relay-purple-strong)]", large ? "size-14" : "size-11")}
     >
       {src && !failed ? (

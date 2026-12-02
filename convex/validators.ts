@@ -4,9 +4,6 @@ import { v, type Infer } from "convex/values";
 export const EMBEDDING_MODEL = "text-embedding-3-small";
 export const EMBEDDING_DIMENSIONS = 1536;
 
-export const vScenarioId = v.union(v.literal("creative"), v.literal("firmware"), v.literal("civic"));
-export const vMemberScenario = v.union(vScenarioId, v.literal("general"));
-
 export const vConstraint = v.object({
   label: v.string(),
   value: v.union(v.string(), v.null()),
@@ -152,24 +149,39 @@ export const vOrigin = v.union(
   v.literal("member_intention"),
 );
 
-export const vIntroState = v.union(
-  v.literal("drafted"),
-  v.literal("requester_approved"),
-  v.literal("counterpart_checked"),
-  v.literal("pending_acceptance"),
-  v.literal("accepted"),
+// first_pending: the member who goes first has not answered. second_pending: the first said yes and the other has not answered.
+export const vProposalState = v.union(
+  v.literal("first_pending"),
+  v.literal("second_pending"),
+  v.literal("connected"),
   v.literal("declined"),
+  v.literal("expired"),
+  v.literal("withdrawn"),
 );
 
-export const vSharedFields = v.object({
-  aim: v.boolean(),
-  blocker: v.boolean(),
-  contributions: v.boolean(),
-  timing: v.boolean(),
-  constraints: v.boolean(),
+export const vDeclineReason = v.union(
+  v.literal("not_relevant"),
+  v.literal("too_many"),
+  v.literal("bad_timing"),
+  v.literal("other"),
+);
+
+/** What one member is shown about the other before both accept. It holds no name and no private constraint. */
+export const vBlindCard = v.object({
+  headline: v.string(),
+  why: v.string(),
+  theirTitle: v.string(),
+  theirAim: v.string(),
+  theirNeed: v.union(v.string(), v.null()),
+  theirOffers: v.array(v.string()),
+  theirTiming: v.union(v.string(), v.null()),
+  yourTitle: v.string(),
+  note: v.union(v.string(), v.null()),
 });
+
+export const vUpdateKind = v.union(v.literal("proposal"), v.literal("connected"), v.literal("message"));
 
 export type IntentionCardV = Infer<typeof vIntentionCard>;
 export type ConditionV = Infer<typeof vCondition>;
 export type FetchOutcomeV = Infer<typeof vFetchOutcome>;
-export type SharedFields = Infer<typeof vSharedFields>;
+export type BlindCard = Infer<typeof vBlindCard>;

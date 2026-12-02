@@ -3,9 +3,11 @@ import { v } from "convex/values";
 import {
   EMBEDDING_DIMENSIONS,
   vAudience,
+  vBlindCard,
   vCondition,
   vConstraintResult,
   vCounterpartOutcome,
+  vDeclineReason,
   vEventKind,
   vEventStatus,
   vEvidenceRef,
@@ -14,124 +16,120 @@ import {
   vFollowUpStatus,
   vIntentionCard,
   vIntentionStatus,
-  vIntroState,
-  vMemberScenario,
   vNetworkCard,
   vOptionKind,
   vOrigin,
+  vProposalState,
   vRunStage,
   vRunStatus,
-  vScenarioId,
   vSearchRound,
-  vSharedFields,
+  vUpdateKind,
 } from "./validators";
 
 export default defineSchema({
-  // People who signed in with Google. Each has one memory MCP key.
+  // Everyone who signed in. A user becomes a member when they redeem an invite.
   users: defineTable({
     name: v.optional(v.string()),
     email: v.optional(v.string()),
     image: v.optional(v.string()),
-    mcpKey: v.optional(v.string()), // secret in this user's memory MCP URL
-  }).index("by_mcp_key", ["mcpKey"]),
-
-  // A board. A guest opens it by its id, kept in localStorage. A signed-in user's board opens only for them.
-  demoSessions: defineTable({
-    createdAt: v.number(),
-    userId: v.optional(v.id("users")),
-    mcpKey: v.optional(v.string()), // legacy per-board MCP key from before sign-in
-    persona: v.optional(v.string()), // set when the demo persona was loaded
+    role: v.optional(v.union(v.literal("admin"), v.literal("member"))),
+    joinedAt: v.optional(v.number()),
+    inviteId: v.optional(v.id("invites")),
+    removedAt: v.optional(v.number()),
+    // How readily Relay proposes introductions to this member. See lib/proactiveness.ts.
+    proactiveness: v.optional(v.object({ level: v.number(), streak: v.number() })),
+    ideasAt: v.optional(v.number()), // last time Relay looked for new ideas in this member's memory
   })
-    .index("by_mcp_key", ["mcpKey"])
+    .index("by_joined", ["joinedAt"])
+    .index("by_email", ["email"]),
+
+  // Invite links. Only the hash of the token is stored.
+  invites: defineTable({
+    tokenHash: v.string(),
+    label: v.string(),
+    createdBy: v.id("users"),
+    maxUses: v.number(),
+    uses: v.number(),
+    expiresAt: v.union(v.number(), v.null()),
+    revokedAt: v.union(v.number(), v.null()),
+    createdAt: v.number(),
+  }).index("by_token_hash", ["tokenHash"]),
+
+  // The key a member's agent sends with every connector call. Only its hash is stored.
+  agentKeys: defineTable({
+    userId: v.id("users"),
+    keyHash: v.string(),
+    hint: v.string(), // last four characters, so the member can tell keys apart
+    createdAt: v.number(),
+    lastUsedAt: v.union(v.number(), v.null()),
+    lastAgent: v.union(v.string(), v.null()),
+  })
+    .index("by_hash", ["keyHash"])
     .index("by_user", ["userId"]),
 
-  // A hidden session that holds one complete live run of the demo persona.
-  // "Start with demo persona" copies it, so the demo does not search again every time.
-  demoTemplates: defineTable({
-    version: v.string(),
-    sessionId: v.id("demoSessions"),
-    status: v.union(v.literal("building"), v.literal("ready")),
+  // Where Relay wakes a member's agent. The secret is the key the agent platform issued for its webhook.
+  agentWebhooks: defineTable({
+    userId: v.id("users"),
+    url: v.string(),
+    secret: v.union(v.string(), v.null()),
     createdAt: v.number(),
-  }).index("by_version", ["version"]),
+    lastAttemptAt: v.union(v.number(), v.null()),
+    lastOk: v.union(v.boolean(), v.null()),
+    lastError: v.union(v.string(), v.null()),
+  }).index("by_user", ["userId"]),
 
-  // Synthetic participants. Every UI surface labels them as synthetic.
-  members: defineTable({
-    key: v.string(),
-    displayName: v.string(),
-    scenarioId: vMemberScenario,
-    contact: v.string(), // synthetic, revealed only after mutual acceptance
-    profile: v.string(),
-    shareableWithRequesters: v.array(v.string()),
-    notes: v.string(),
-    datasetVersion: v.string(),
-  }).index("by_key", ["key"]),
-
-  // Selected context a requester pasted. Private to the owner's extraction step.
-  memorySources: defineTable({
-    sessionId: v.id("demoSessions"),
-    scenarioId: v.union(vScenarioId, v.null()),
-    title: v.optional(v.string()),
-    source: v.optional(v.string()), // the agent that saved it through the memory MCP, e.g. "Grok"
-    category: v.optional(v.string()), // demo label such as "Work" or "Just a passing remark"
-    sample: v.optional(v.boolean()), // demo persona memory
-    text: v.string(),
+  // One row per saved memory. The text lives in Supermemory, in the member's own container.
+  memories: defineTable({
+    userId: v.id("users"),
+    title: v.string(),
+    source: v.union(v.string(), v.null()), // the agent that saved it, e.g. "Grok"
+    supermemoryId: v.union(v.string(), v.null()),
     createdAt: v.number(),
   })
-    .index("by_session", ["sessionId"])
-    .index("by_session_created_at", ["sessionId", "createdAt"])
-    .searchIndex("search_text", { searchField: "text", filterFields: ["sessionId"] }),
+    .index("by_user_created_at", ["userId", "createdAt"])
+    .searchIndex("search_title", { searchField: "title", filterFields: ["userId"] }),
 
   intentions: defineTable({
-    owner: v.union(
-      v.object({ kind: v.literal("requester"), sessionId: v.id("demoSessions") }),
-      v.object({ kind: v.literal("member"), memberId: v.id("members") }),
-    ),
-    memorySourceId: v.union(v.id("memorySources"), v.null()),
-    scenarioId: v.union(vMemberScenario, v.null()),
+    userId: v.id("users"),
+    memoryId: v.union(v.id("memories"), v.null()),
     status: vIntentionStatus,
+    // network: other members' agents may match it. private: public options only.
     audience: vAudience,
+    sensitive: v.union(v.string(), v.null()), // category that made it private, set at extraction
     revision: v.number(),
     card: vIntentionCard,
     evidence: v.array(vEvidenceRef),
     questions: v.array(v.string()),
     blockedTerms: v.array(v.string()),
-    kind: v.optional(v.union(v.literal("need"), v.literal("offer"))),
-    inferred: v.optional(v.boolean()), // proposed from a passing remark rather than a stated goal
-    // Automatic discovery: planning happens before the first run exists.
-    auto: v.optional(v.object({ state: v.union(v.literal("planning"), v.literal("started"), v.literal("failed")), error: v.union(v.string(), v.null()) })),
+    kind: v.union(v.literal("need"), v.literal("offer")),
+    inferred: v.boolean(), // proposed from a passing remark or the profile rather than a stated goal
+    basis: v.union(v.string(), v.null()), // for an idea Relay proposed: the profile facts behind it
+    auto: v.object({ state: v.union(v.literal("planning"), v.literal("started"), v.literal("failed")), error: v.union(v.string(), v.null()) }),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
-    .index("by_member", ["owner.memberId"])
-    .index("by_memory", ["memorySourceId"])
-    .index("by_session", ["owner.sessionId"]),
+    .index("by_user", ["userId"])
+    .index("by_user_memory", ["userId", "memoryId"])
+    .index("by_memory", ["memoryId"]),
 
-  // Retrieval facets. searchKey = "<on|off>:<field>" because vector filters cannot AND fields.
+  // Retrieval facets of matchable intentions. searchKey = "on:<field>" because vector filters cannot AND fields.
   facets: defineTable({
     intentionId: v.id("intentions"),
-    memberId: v.id("members"),
-    field: v.union(
-      v.literal("aim"),
-      v.literal("blocker"),
-      v.literal("contribution"),
-      v.literal("profile"),
-      v.literal("intention_text"),
-    ),
+    userId: v.id("users"),
+    field: v.union(v.literal("aim"), v.literal("blocker"), v.literal("contribution")),
     searchKey: v.string(),
     text: v.string(),
-    embedding: v.optional(v.array(v.float64())),
+    embedding: v.array(v.float64()),
     revision: v.number(),
   })
     .index("by_intention", ["intentionId"])
+    .index("by_user", ["userId"])
     .vectorIndex("by_embedding", {
       vectorField: "embedding",
       dimensions: EMBEDDING_DIMENSIONS,
       filterFields: ["searchKey"],
-    })
-    .searchIndex("by_text", { searchField: "text", filterFields: ["searchKey"] }),
+    }),
 
-  // LLM solution plan for one intention revision. Proposed before the brief is approved
-  // so the user approves the exact public queries.
   solutionPlans: defineTable({
     intentionId: v.id("intentions"),
     revision: v.number(),
@@ -144,11 +142,10 @@ export default defineSchema({
     ),
     capabilities: v.array(v.object({ capability: v.string(), rationale: v.string(), memberQuery: v.string() })),
     proposedQueries: v.array(v.string()),
-    peopleQueries: v.optional(v.array(v.string())),
+    peopleQueries: v.array(v.string()),
     rejectedQueries: v.array(v.object({ query: v.string(), reason: v.string() })),
     model: v.string(),
     promptVersion: v.string(),
-    threadId: v.string(),
     createdAt: v.number(),
   }).index("by_intention_revision", ["intentionId", "revision"]),
 
@@ -164,20 +161,15 @@ export default defineSchema({
   }).index("by_intention_revision", ["intentionId", "revision"]),
 
   runs: defineTable({
-    sessionId: v.id("demoSessions"),
+    userId: v.id("users"),
     intentionId: v.id("intentions"),
     revision: v.number(),
     briefId: v.id("searchBriefs"),
-    mode: v.union(v.literal("live"), v.literal("replay")),
-    // members_only skips public discovery. Evaluation uses it to measure what public evidence adds.
-    variant: v.optional(v.union(v.literal("full"), v.literal("members_only"))),
-    replayOf: v.union(v.id("runs"), v.null()),
-    recordedAt: v.union(v.number(), v.null()), // for replay: when the source run was recorded
     stage: vRunStage,
     status: vRunStatus,
     branches: v.object({
-      public: v.union(v.literal("pending"), v.literal("running"), v.literal("succeeded"), v.literal("partial"), v.literal("failed"), v.literal("skipped")),
-      members: v.union(v.literal("pending"), v.literal("running"), v.literal("succeeded"), v.literal("partial"), v.literal("failed")),
+      public: v.union(v.literal("pending"), v.literal("running"), v.literal("succeeded"), v.literal("partial"), v.literal("failed")),
+      members: v.union(v.literal("pending"), v.literal("running"), v.literal("succeeded"), v.literal("failed"), v.literal("skipped")),
     }),
     followUp: v.object({
       status: vFollowUpStatus,
@@ -185,7 +177,6 @@ export default defineSchema({
       affects: v.union(v.string(), v.null()),
       reason: v.union(v.string(), v.null()),
     }),
-    // Preserve additional-search history saved by earlier deployments.
     more: v.optional(v.object({
       target: v.union(v.literal("people"), v.literal("places")),
       status: v.union(v.literal("running"), v.literal("succeeded"), v.literal("failed")),
@@ -197,13 +188,12 @@ export default defineSchema({
     model: v.string(),
     embeddingModel: v.string(),
     promptVersion: v.string(),
-    threadId: v.union(v.string(), v.null()),
     budget: v.object({ searchQueries: v.number(), fetchedPages: v.number(), modelCalls: v.number() }),
     error: v.union(v.string(), v.null()),
     startedAt: v.number(),
     completedAt: v.union(v.number(), v.null()),
   })
-    .index("by_session", ["sessionId"])
+    .index("by_user_started_at", ["userId", "startedAt"])
     .index("by_intention_revision", ["intentionId", "revision"]),
 
   runEvents: defineTable({
@@ -218,16 +208,6 @@ export default defineSchema({
     at: v.number(),
   }).index("by_run", ["runId"]),
 
-  // Recorded external calls. Replay reads these instead of calling Telem or OpenAI.
-  callLog: defineTable({
-    runId: v.id("runs"),
-    key: v.string(),
-    response: v.any(),
-    durationMs: v.number(),
-    at: v.number(),
-  }).index("by_run_key", ["runId", "key"]),
-
-  // Inferred hypotheses and capabilities attached to a run, plus capabilities revealed by sources.
   hypotheses: defineTable({
     runId: v.id("runs"),
     kind: v.union(v.literal("solution"), v.literal("capability")),
@@ -251,7 +231,7 @@ export default defineSchema({
     content: v.union(v.string(), v.null()),
   }).index("by_run", ["runId"]),
 
-  // Public posts by people, found through Telem's social providers (X, TikTok, Reddit, and others).
+  // Public posts by people, found through Telem's social providers. Off unless PEOPLE_SEARCH is "on".
   people: defineTable({
     runId: v.id("runs"),
     platform: v.string(),
@@ -259,7 +239,7 @@ export default defineSchema({
     url: v.string(),
     author: v.union(v.string(), v.null()),
     title: v.string(),
-    reason: v.optional(v.string()), // generated relevance explanation, separate from source text
+    reason: v.optional(v.string()),
     about: v.optional(v.string()),
     excerpt: v.optional(v.string()),
     evidenceQuote: v.optional(v.string()),
@@ -281,11 +261,12 @@ export default defineSchema({
     fetched: v.boolean(),
   }).index("by_run", ["runId"]),
 
+  // Another member's intention retrieved for a run. The run's owner never sees who it belongs to.
   candidates: defineTable({
     runId: v.id("runs"),
     intentionId: v.id("intentions"),
-    memberId: v.id("members"),
-    retrievedBy: v.array(v.string()), // "aim", "contribution", "capability: composer", ...
+    userId: v.id("users"), // the other member
+    retrievedBy: v.array(v.string()),
     similarity: v.number(), // diagnostic only
     networkCard: vNetworkCard, // projection captured at retrieval time
     requesterCheck: v.union(
@@ -300,18 +281,17 @@ export default defineSchema({
     rejectionReason: v.union(v.string(), v.null()),
   }).index("by_run", ["runId"]),
 
-  // The counterpart's private reasoning. Never returned by a public query.
+  // What the counterpart's agent concluded for its own member. Shown only to that member, in their proposal.
   counterpartPrivate: defineTable({
     candidateId: v.id("candidates"),
     reasonForMember: v.string(),
-    threadId: v.string(),
   }).index("by_candidate", ["candidateId"]),
 
   options: defineTable({
     runId: v.id("runs"),
     kind: vOptionKind,
     title: v.string(),
-    why: v.optional(v.string()),
+    why: v.string(),
     summary: v.string(),
     fitCategory: vFitCategory,
     constraintResults: v.array(vConstraintResult),
@@ -330,34 +310,105 @@ export default defineSchema({
     excludedReason: v.union(v.string(), v.null()),
   }).index("by_run", ["runId"]),
 
-  introductions: defineTable({
-    sessionId: v.id("demoSessions"),
+  // A proposed introduction between two members. `first` hears about it first; `second` hears only if first accepts.
+  proposals: defineTable({
+    pairKey: v.string(), // the two user ids, sorted and joined, so a pair is proposed once
+    firstId: v.id("users"),
+    secondId: v.id("users"),
+    firstIntentionId: v.id("intentions"),
+    secondIntentionId: v.id("intentions"),
     runId: v.id("runs"),
-    optionId: v.id("options"),
     candidateId: v.id("candidates"),
-    requesterIntentionId: v.id("intentions"),
-    counterpartIntentionId: v.id("intentions"),
-    opportunityId: v.union(v.id("opportunities"), v.null()),
-    sharedFields: vSharedFields,
-    sharedCard: v.any(), // exactly what the counterpart receives
-    message: v.string(),
-    state: vIntroState,
-    counterpartOutcome: v.union(vCounterpartOutcome, v.null()),
-    counterpartNote: v.union(v.string(), v.null()),
-    requesterAccepted: v.boolean(),
-    counterpartAccepted: v.union(v.boolean(), v.null()),
-    synthetic: v.literal(true),
+    fit: vFitCategory,
+    forFirst: vBlindCard,
+    forSecond: vBlindCard,
+    state: vProposalState,
+    secondAskedAt: v.union(v.number(), v.null()), // when the first member said yes and the second was asked
+    declinedBy: v.union(v.id("users"), v.null()),
+    declineReason: v.union(vDeclineReason, v.null()),
+    conversationId: v.union(v.id("conversations"), v.null()),
     createdAt: v.number(),
     updatedAt: v.number(),
+    expiresAt: v.number(), // deadline for whoever is being asked now
   })
-    .index("by_option", ["optionId"])
-    .index("by_session", ["sessionId"]),
+    .index("by_pair", ["pairKey"])
+    .index("by_first_state", ["firstId", "state"])
+    .index("by_second_state", ["secondId", "state"])
+    .index("by_state_expires_at", ["state", "expiresAt"]),
 
-  evalResults: defineTable({
-    datasetVersion: v.string(),
-    method: v.string(),
-    caseId: v.string(),
-    observation: v.any(),
+  // A pair Relay would have proposed but held back because a member's proactiveness level had no room.
+  heldMatches: defineTable({
+    pairKey: v.string(),
+    runId: v.id("runs"),
+    candidateId: v.id("candidates"),
+    optionId: v.id("options"),
+    waitingOn: v.array(v.id("users")),
     createdAt: v.number(),
-  }).index("by_dataset", ["datasetVersion"]),
+  })
+    .index("by_pair", ["pairKey"])
+    .index("by_created_at", ["createdAt"]),
+
+  conversations: defineTable({
+    proposalId: v.id("proposals"),
+    pairKey: v.string(),
+    createdAt: v.number(),
+    lastMessageAt: v.union(v.number(), v.null()),
+    closedBy: v.union(v.id("users"), v.null()), // set when either member blocks the other
+  }).index("by_pair", ["pairKey"]),
+
+  conversationMembers: defineTable({
+    conversationId: v.id("conversations"),
+    userId: v.id("users"),
+    otherId: v.id("users"),
+    lastReadAt: v.number(),
+  })
+    .index("by_user", ["userId"])
+    .index("by_conversation_user", ["conversationId", "userId"]),
+
+  messages: defineTable({
+    conversationId: v.id("conversations"),
+    senderId: v.id("users"),
+    text: v.string(),
+    createdAt: v.number(),
+  })
+    .index("by_conversation_created_at", ["conversationId", "createdAt"])
+    .index("by_sender_created_at", ["senderId", "createdAt"]),
+
+  // A block removes the pair from matching and closes their conversation.
+  blocks: defineTable({
+    blockerId: v.id("users"),
+    blockedId: v.id("users"),
+    pairKey: v.string(),
+    createdAt: v.number(),
+  })
+    .index("by_pair", ["pairKey"])
+    .index("by_blocker", ["blockerId"]),
+
+  reports: defineTable({
+    reporterId: v.id("users"),
+    reportedId: v.id("users"),
+    conversationId: v.id("conversations"),
+    reason: v.string(),
+    createdAt: v.number(),
+    resolvedAt: v.union(v.number(), v.null()),
+    resolvedBy: v.union(v.id("users"), v.null()),
+  }).index("by_resolved_at", ["resolvedAt"]),
+
+  // Things a member's agent has not yet picked up. A webhook wakes the agent; the agent then calls get_updates.
+  updates: defineTable({
+    userId: v.id("users"),
+    kind: vUpdateKind,
+    proposalId: v.union(v.id("proposals"), v.null()),
+    conversationId: v.union(v.id("conversations"), v.null()),
+    summary: v.string(), // safe to send to the member's own agent: no other member's name before both accept
+    createdAt: v.number(),
+    seenAt: v.union(v.number(), v.null()),
+  }).index("by_user_seen_at", ["userId", "seenAt"]),
+
+  // One row per webhook wake that is waiting or retrying, so a burst of updates sends one wake.
+  wakes: defineTable({
+    userId: v.id("users"),
+    attempts: v.number(),
+    createdAt: v.number(),
+  }).index("by_user", ["userId"]),
 });

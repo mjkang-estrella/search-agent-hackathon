@@ -1,264 +1,243 @@
-// Drafts, approval, revisions, solution plans, and approved projections.
-import { v } from "convex/values";
-import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx, type QueryCtx } from "./_generated/server";
-import { requireSession, requireSessionInAction } from "./sessions";
-import { createRun } from "./discovery";
+// Memories, the intentions extracted from them, solution plans, and the automatic search that follows.
+// Connecting an agent is the member's standing consent, so an extracted intention is matchable at once
+// unless it is about a sensitive topic.
+import { ConvexError, v } from "convex/values";
+import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { modelName, modelTask, newThread } from "./agents";
-import { vIntentionCard, vScenarioId } from "./validators";
+import { modelName, modelTask } from "./agents";
+import { createRun } from "./discovery";
+import { removeFacets } from "./matching";
+import { withdrawForIntention } from "./matchmaker";
+import { requireMember, requireMemberInAction } from "./members";
+import { forgetMemory, memberProfile, readMemory, storeMemory, type MemberProfile } from "./supermemory";
+import { vIntentionCard } from "./validators";
 import { PROMPT_VERSION, zExtraction, zSolutionPlan, type IntentionCard } from "../lib/contracts";
-import { guardQuery, quoteExists } from "../lib/rules";
-import { SCENARIOS } from "./fixtures/data";
-import { DEMO_PERSONA } from "./fixtures/persona";
+import { guardQuery, quoteExists, sensitiveTopic } from "../lib/rules";
 
 const EMAIL_G = /[\w.+-]+@[\w-]+\.[\w.-]+/g;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-export const listScenarios = query({
-  args: {},
-  handler: async () =>
-    SCENARIOS.map((s) => ({ id: s.id, label: s.label, requesterName: s.requesterName, context: s.context })),
-});
+/** Each memory starts several model calls and a web search, so a member's daily number is capped. */
+function dailyMemoryLimit(): number {
+  return Number(process.env.DAILY_MEMORY_LIMIT ?? 40);
+}
 
-async function ownedIntention(ctx: QueryCtx, sessionId: Id<"demoSessions">, intentionId: Id<"intentions">) {
-  await requireSession(ctx, sessionId);
+async function ownedIntention(ctx: QueryCtx, intentionId: Id<"intentions">): Promise<Doc<"intentions">> {
+  const member = await requireMember(ctx);
   const intention = await ctx.db.get(intentionId);
-  if (!intention || intention.owner.kind !== "requester" || intention.owner.sessionId !== sessionId) {
-    throw new Error("Intention not found in this session");
-  }
+  if (!intention || intention.userId !== member._id) throw new ConvexError("Intention not found");
   return intention;
 }
 
-// ---------- Extraction ----------
+// ---------- Saving a memory ----------
 
 const vDraft = v.object({
   kind: v.union(v.literal("need"), v.literal("offer")),
   inferred: v.boolean(),
+  basis: v.union(v.string(), v.null()),
+  sensitive: v.union(v.string(), v.null()),
   card: vIntentionCard,
   evidence: v.array(v.object({ quote: v.string(), field: v.any(), verified: v.boolean() })),
   questions: v.array(v.string()),
   blockedTerms: v.array(v.string()),
 });
 
-/** Extracts up to three intentions from one memory and stores them. */
-export async function extractMemory(
-  ctx: ActionCtx,
-  args: { sessionId: Id<"demoSessions">; text: string; scenarioId: "creative" | "firmware" | "civic" | null; auto: boolean; source?: string; sample?: boolean; category?: string; createdAt?: number },
-): Promise<Id<"intentions">[]> {
+function profileBlock(profile: MemberProfile): string {
+  const lines = [...profile.static, ...profile.dynamic].slice(0, 30);
+  return lines.length ? `\n<profile>\n${lines.map((l) => `- ${l}`).join("\n")}\n</profile>` : "";
+}
+
+/** The category that keeps a card out of member matching, from the model's flag or the word check behind it. */
+export function sensitivityOf(sensitive: string | null, card: Pick<IntentionCard, "title" | "aim" | "blocker">): string | null {
+  return sensitive ?? sensitiveTopic(`${card.title}. ${card.aim}. ${card.blocker ?? ""}`);
+}
+
+/**
+ * Stores one memory in Supermemory, extracts up to three intentions from it, and starts a search for each.
+ * Returns the new intention ids.
+ */
+export async function saveMemory(ctx: ActionCtx, args: { userId: Id<"users">; text: string; source: string | null }): Promise<Id<"intentions">[]> {
   const text = args.text.trim();
-  if (text.length < 20) throw new Error("Add at least a sentence");
-  if (text.length > 8000) throw new Error("A memory is limited to 8,000 characters");
-  const threadId = await newThread(ctx, "Extraction");
-  const { value } = await modelTask(ctx, { mode: "unrecorded" }, {
-    key: "extraction",
-    agent: "requester",
-    threadId,
-    schema: zExtraction,
-    prompt: `Read the person's memory below and extract the distinct things they are trying to do. Return one to three intentions; most memories hold one or two. Do not split one goal into steps.
+  if (text.length < 20) throw new ConvexError("Add at least a sentence");
+  if (text.length > 8000) throw new ConvexError("A memory is limited to 8,000 characters");
+  const used: number = await ctx.runQuery(internal.intentions.memoriesToday, { userId: args.userId });
+  if (used >= dailyMemoryLimit()) throw new ConvexError(`Relay takes up to ${dailyMemoryLimit()} memories a day per member. Try again tomorrow.`);
+
+  const supermemoryId = await storeMemory(args.userId, text, args.source);
+  try {
+    // The profile is background only. A memory is still saved when Supermemory cannot return one.
+    const profile = await memberProfile(args.userId).catch(() => ({ static: [], dynamic: [] }));
+    const { value } = await modelTask(ctx, {
+      key: "extraction",
+      agent: "requester",
+      schema: zExtraction,
+      prompt: `Read the person's memory below and extract the distinct things they are trying to do. Return one to three intentions; most memories hold one or two. Do not split one goal into steps.
 
 Rules for each intention:
 - kind: need when they want something, offer when they could give something to others. Selling, lending, or giving away something they own is an offer.
-- A memory may state no goal, only an interest, skill, habit, or spare resource ("I like washing cars", "my 3D printer sits idle"). Then propose an offer: what they could do for people who need it, for pay, a trade, or goodwill. Set inferred to true. Example: "I like washing cars" becomes the offer "Wash cars for people who'd pay or trade". A skill they rarely use or miss using is an offer too: "I speak Korean but rarely use it" becomes "Help Korean learners practice".
-- title: 2 to 5 plain words, starting with a verb, e.g. "Turn a poem into a song" or "Wash cars for neighbors".
+- A memory may state no goal, only an interest, skill, habit, or spare resource ("my 3D printer sits idle"). Then propose an offer: what they could do for people who need it. Set inferred to true. A skill they rarely use or miss using is an offer too: "I speak Korean but rarely use it" becomes "Help Korean learners practice".
+- title: 2 to 5 plain words, starting with a verb, e.g. "Turn a poem into a song".
 - aim: what they are trying to achieve. blocker: what would help them move forward. contributions: what they could offer others.
 - hardConstraints make a connection unusable if violated (schedule, budget ceiling, location, language). softConstraints are preferences.
 - privateConstraints are personal details that matter for matching but should not be shown to other members (health, employer, family). Keep them out of every other field.
 - topics are generic public phrases (e.g. "songwriting collaboration", "ESP32 I2C sensor"). No names, emails, street addresses, or private details.
-- evidence quotes must be copied exactly from the memory.
+- evidence quotes must be copied exactly from the memory, not from the profile.
 - blockedTerms: names of people, emails, phone numbers, street addresses, employers, and health details that must never appear in a public web query. Never block cities, neighborhoods, countries, or general topics: they make searches useful.
 - questions: at most two, only about missing facts that would change which options fit. Leave unknown values null rather than guessing.
+- sensitive: set the category when the intention itself is about the person's health, money trouble, a personal relationship, their housing situation, their travel dates, or where they are. Such an intention is never shown to other members. Otherwise null.
+- The profile, when present, is background about the same person. Use it to fill constraints the memory leaves out. Do not extract intentions from the profile alone.
 
 <memory>
 ${text}
-</memory>`,
-  });
-  const emails = text.match(EMAIL_G) ?? [];
-  return await ctx.runMutation(internal.intentions.insertMemory, {
-    sessionId: args.sessionId,
-    scenarioId: args.scenarioId,
-    title: value.memoryTitle,
-    text,
-    source: args.source,
-    sample: args.sample,
-    category: args.category,
-    createdAt: args.createdAt,
-    auto: args.auto,
-    drafts: value.intentions.map((d) => ({
-      kind: d.kind,
-      inferred: d.inferred,
-      card: {
-        title: d.title,
-        aim: d.aim,
-        blocker: d.blocker,
-        contributions: d.contributions,
-        timing: d.timing,
-        topics: d.topics,
-        hardConstraints: d.hardConstraints,
-        softConstraints: d.softConstraints,
-        privateConstraints: d.privateConstraints,
-      },
-      evidence: d.evidence.map((e) => ({ ...e, verified: quoteExists(e.quote, text) })),
-      questions: d.questions.slice(0, 2),
-      blockedTerms: [...new Set([...d.blockedTerms, ...emails])],
-    })),
-  });
-}
-
-/** Stores a memory, extracts its intentions, and starts discovery for each without an approval step. */
-export const addMemory = action({
-  args: { sessionId: v.id("demoSessions"), text: v.string(), scenarioId: v.union(vScenarioId, v.null()) },
-  returns: v.array(v.id("intentions")),
-  handler: async (ctx, args): Promise<Id<"intentions">[]> => {
-    await requireSessionInAction(ctx, args.sessionId);
-    return extractMemory(ctx, { ...args, auto: true });
-  },
-});
-
-/** Called by the memory MCP endpoint when an agent saves a memory. */
-export const ingestMemory = internalAction({
-  args: { sessionId: v.id("demoSessions"), text: v.string(), source: v.string() },
-  handler: async (ctx, args): Promise<Id<"intentions">[]> =>
-    extractMemory(ctx, { sessionId: args.sessionId, text: args.text, scenarioId: null, auto: true, source: args.source }),
-});
-
-export const getPersona = query({
-  args: {},
-  handler: async () => ({
-    name: DEMO_PERSONA.name,
-    tagline: DEMO_PERSONA.tagline,
-    memories: DEMO_PERSONA.memories.length,
-    agents: [...new Set(DEMO_PERSONA.memories.map((m) => m.source))],
-  }),
-});
-
-/**
- * Loads the demo persona. When saved results exist for the current persona version, they are copied
- * into this session at once. Otherwise every memory is read and searched live.
- */
-export const startDemoPersona = action({
-  args: { sessionId: v.id("demoSessions") },
-  handler: async (ctx, { sessionId }): Promise<void> => {
-    await requireSessionInAction(ctx, sessionId);
-    const already: boolean = await ctx.runMutation(internal.intentions.markPersona, { sessionId, persona: DEMO_PERSONA.name });
-    if (already) return;
-    const copied: boolean = await ctx.runAction(internal.demo.copyTemplate, { sessionId });
-    if (copied) return;
-    await loadPersonaLive(ctx, sessionId);
-  },
-});
-
-export async function loadPersonaLive(ctx: ActionCtx, sessionId: Id<"demoSessions">) {
-  // Timestamps follow list order, so the first memories stay on top however fast each extraction finishes.
-  const base = Date.now();
-  await Promise.all(
-    DEMO_PERSONA.memories.map((m, i) =>
-      extractMemory(ctx, {
-        sessionId, text: m.text, scenarioId: m.scenarioId, auto: true, source: m.source, sample: true, category: m.category, createdAt: base - i * 1000,
-      }),
-    ),
-  );
-}
-
-/** Runs one intention's search again, live. */
-export const searchAgain = mutation({
-  args: { sessionId: v.id("demoSessions"), intentionId: v.id("intentions") },
-  handler: async (ctx, { sessionId, intentionId }) => {
-    const intention = await ownedIntention(ctx, sessionId, intentionId);
-    await ctx.db.patch(intention._id, { status: "approved", auto: { state: "planning", error: null } });
-    await ctx.scheduler.runAfter(0, internal.intentions.autoDiscover, { intentionId });
-  },
-});
-
-export const markPersona = internalMutation({
-  args: { sessionId: v.id("demoSessions"), persona: v.string() },
-  returns: v.boolean(),
-  handler: async (ctx, { sessionId, persona }) => {
-    const session = await ctx.db.get(sessionId);
-    if (!session) throw new Error("Session not found");
-    if (session.persona) return true;
-    await ctx.db.patch(sessionId, { persona });
-    return false;
-  },
-});
-
-export const listMemoriesForMcp = internalQuery({
-  args: { sessionId: v.id("demoSessions") },
-  handler: async (ctx, { sessionId }) => {
-    const rows = await ctx.db.query("memorySources").withIndex("by_session", (q) => q.eq("sessionId", sessionId)).order("desc").take(50);
-    return rows.map((m) => ({ title: m.title ?? null, source: m.source ?? null, text: m.text, savedAt: new Date(m.createdAt).toISOString() }));
-  },
-});
-
-/** Draft-only extraction used by the review flow and scripts. Returns the first intention. */
-export const extractIntentions = action({
-  args: { sessionId: v.id("demoSessions"), selectedText: v.string(), scenarioId: v.union(vScenarioId, v.null()) },
-  returns: v.id("intentions"),
-  handler: async (ctx, args): Promise<Id<"intentions">> => {
-    await requireSessionInAction(ctx, args.sessionId);
-    return (await extractMemory(ctx, { sessionId: args.sessionId, text: args.selectedText, scenarioId: args.scenarioId, auto: false }))[0];
-  },
-});
-
-export const insertMemory = internalMutation({
-  args: {
-    sessionId: v.id("demoSessions"),
-    scenarioId: v.union(vScenarioId, v.null()),
-    title: v.string(),
-    text: v.string(),
-    source: v.optional(v.string()),
-    sample: v.optional(v.boolean()),
-    category: v.optional(v.string()),
-    createdAt: v.optional(v.number()),
-    auto: v.boolean(),
-    drafts: v.array(vDraft),
-  },
-  returns: v.array(v.id("intentions")),
-  handler: async (ctx, args) => {
-    const now = Date.now();
-    const memorySourceId = await ctx.db.insert("memorySources", {
-      sessionId: args.sessionId, scenarioId: args.scenarioId, title: args.title, text: args.text, source: args.source, sample: args.sample, category: args.category, createdAt: args.createdAt ?? now,
+</memory>${profileBlock(profile)}`,
     });
-    const ids: Id<"intentions">[] = [];
-    for (const d of args.drafts) {
-      const id = await ctx.db.insert("intentions", {
-        owner: { kind: "requester", sessionId: args.sessionId },
-        memorySourceId,
-        scenarioId: args.scenarioId,
-        status: args.auto ? "approved" : "draft",
-        audience: "network",
-        revision: 1,
-        card: d.card,
-        evidence: d.evidence,
-        questions: d.questions,
-        blockedTerms: d.blockedTerms,
+    const emails = text.match(EMAIL_G) ?? [];
+    return await ctx.runMutation(internal.intentions.insertMemory, {
+      userId: args.userId,
+      title: value.memoryTitle.slice(0, 80),
+      source: args.source,
+      supermemoryId,
+      drafts: value.intentions.map((d) => ({
         kind: d.kind,
         inferred: d.inferred,
-        auto: args.auto ? { state: "planning", error: null } : undefined,
-        createdAt: now,
-        updatedAt: now,
-      });
-      ids.push(id);
-      if (args.auto) await ctx.scheduler.runAfter(0, internal.intentions.autoDiscover, { intentionId: id });
-    }
-    return ids;
+        basis: null,
+        sensitive: d.sensitive,
+        card: {
+          title: d.title, aim: d.aim, blocker: d.blocker, contributions: d.contributions, timing: d.timing, topics: d.topics,
+          hardConstraints: d.hardConstraints, softConstraints: d.softConstraints, privateConstraints: d.privateConstraints,
+        },
+        evidence: d.evidence.map((e) => ({ ...e, verified: quoteExists(e.quote, text) })),
+        questions: d.questions.slice(0, 2),
+        blockedTerms: [...new Set([...d.blockedTerms, ...emails])],
+      })),
+    });
+  } catch (e) {
+    // Nothing in Relay points at the stored text, so it is removed rather than left behind.
+    await forgetMemory(args.userId, supermemoryId).catch(() => {});
+    throw e;
+  }
+}
+
+/** A member adds a memory on the site. */
+export const addMemory = action({
+  args: { text: v.string() },
+  returns: v.array(v.id("intentions")),
+  handler: async (ctx, { text }): Promise<Id<"intentions">[]> => saveMemory(ctx, { userId: await requireMemberInAction(ctx), text, source: null }),
+});
+
+/** A member's agent saves a memory through the connector. */
+export const ingestMemory = internalAction({
+  args: { userId: v.id("users"), text: v.string(), source: v.union(v.string(), v.null()) },
+  handler: async (ctx, args): Promise<Id<"intentions">[]> => saveMemory(ctx, args),
+});
+
+export const memoriesToday = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) =>
+    (await ctx.db.query("memories").withIndex("by_user_created_at", (q) => q.eq("userId", userId).gt("createdAt", Date.now() - DAY_MS)).take(500)).length,
+});
+
+/** Stores intentions and starts the search and the matching index for each. */
+export async function insertIntentions(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  memoryId: Id<"memories"> | null,
+  drafts: (typeof vDraft.type)[],
+): Promise<Id<"intentions">[]> {
+  const now = Date.now();
+  const ids: Id<"intentions">[] = [];
+  for (const d of drafts) {
+    const sensitive = sensitivityOf(d.sensitive, d.card);
+    const id = await ctx.db.insert("intentions", {
+      userId,
+      memoryId,
+      status: "approved",
+      audience: sensitive ? "private" : "network",
+      sensitive,
+      revision: 1,
+      card: d.card,
+      evidence: d.evidence,
+      questions: d.questions,
+      blockedTerms: d.blockedTerms,
+      kind: d.kind,
+      inferred: d.inferred,
+      basis: d.basis,
+      auto: { state: "planning", error: null },
+      createdAt: now,
+      updatedAt: now,
+    });
+    ids.push(id);
+    await ctx.scheduler.runAfter(0, internal.intentions.autoDiscover, { intentionId: id });
+    if (!sensitive) await ctx.scheduler.runAfter(0, internal.matching.indexIntention, { intentionId: id });
+  }
+  return ids;
+}
+
+export const insertMemory = internalMutation({
+  args: { userId: v.id("users"), title: v.string(), source: v.union(v.string(), v.null()), supermemoryId: v.string(), drafts: v.array(vDraft) },
+  returns: v.array(v.id("intentions")),
+  handler: async (ctx, args) => {
+    const memoryId = await ctx.db.insert("memories", { userId: args.userId, title: args.title, source: args.source, supermemoryId: args.supermemoryId, createdAt: Date.now() });
+    return insertIntentions(ctx, args.userId, memoryId, args.drafts);
   },
 });
 
-/** Plans an intention, approves its guarded public queries on the user's standing instruction, and starts a live run. */
+export const insertIdeas = internalMutation({
+  args: { userId: v.id("users"), drafts: v.array(vDraft) },
+  returns: v.array(v.id("intentions")),
+  handler: async (ctx, args) => insertIntentions(ctx, args.userId, null, args.drafts),
+});
+
+export const listMemoriesForAgent = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) => {
+    const rows = await ctx.db.query("memories").withIndex("by_user_created_at", (q) => q.eq("userId", userId)).order("desc").take(50);
+    return Promise.all(rows.map(async (m) => ({
+      title: m.title,
+      source: m.source,
+      savedAt: new Date(m.createdAt).toISOString(),
+      intentions: (await ctx.db.query("intentions").withIndex("by_memory", (q) => q.eq("memoryId", m._id)).collect()).map((i) => i.card.title),
+    })));
+  },
+});
+
+export const memoryForOwner = internalQuery({
+  args: { userId: v.id("users"), memoryId: v.id("memories") },
+  handler: async (ctx, { userId, memoryId }) => {
+    const m = await ctx.db.get(memoryId);
+    return m && m.userId === userId ? m : null;
+  },
+});
+
+/** The original text of one of the member's memories, read from Supermemory. */
+export const readMemoryText = action({
+  args: { memoryId: v.id("memories") },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { memoryId }): Promise<string | null> => {
+    const userId = await requireMemberInAction(ctx);
+    const memory: Doc<"memories"> | null = await ctx.runQuery(internal.intentions.memoryForOwner, { userId, memoryId });
+    if (!memory) throw new ConvexError("Memory not found");
+    return memory.supermemoryId ? await readMemory(memory.supermemoryId) : null;
+  },
+});
+
+// ---------- Search ----------
+
+/** Plans an intention, keeps the public queries that pass the outbound guard, and starts a run. */
 export const autoDiscover = internalAction({
   args: { intentionId: v.id("intentions") },
   handler: async (ctx, { intentionId }): Promise<void> => {
     const intention: Doc<"intentions"> | null = await ctx.runQuery(internal.intentions.getForPlanning, { intentionId });
-    if (!intention || intention.owner.kind !== "requester" || intention.status !== "approved") return;
+    if (!intention || intention.status !== "approved") return;
     try {
-      const threadId = await newThread(ctx, `Solution plan: ${intention.card.title}`);
-      const { value, proposedQueries, rejectedQueries, peopleQueries } = await solutionPlan(ctx, intention.card, intention.blockedTerms, threadId);
+      const { value, proposedQueries, rejectedQueries, peopleQueries } = await solutionPlan(ctx, intention.card, intention.blockedTerms);
       if (!proposedQueries.length) throw new Error("Every proposed query was blocked by the outbound guard");
       const planId = await ctx.runMutation(internal.intentions.insertPlan, {
         intentionId, revision: intention.revision, hypotheses: value.hypotheses, capabilities: value.capabilities,
-        proposedQueries, peopleQueries, rejectedQueries, model: modelName(), threadId,
+        proposedQueries, peopleQueries, rejectedQueries, model: modelName(),
       });
-      await ctx.runMutation(internal.intentions.autoApproveAndRun, { intentionId, planId });
+      await ctx.runMutation(internal.intentions.startRun, { intentionId, planId });
     } catch (e) {
       await ctx.runMutation(internal.intentions.setAuto, { intentionId, state: "failed", error: (e as Error).message });
     }
@@ -267,16 +246,17 @@ export const autoDiscover = internalAction({
 
 export const setAuto = internalMutation({
   args: { intentionId: v.id("intentions"), state: v.union(v.literal("planning"), v.literal("started"), v.literal("failed")), error: v.union(v.string(), v.null()) },
-  handler: async (ctx, { intentionId, state, error }) => ctx.db.patch(intentionId, { auto: { state, error } }),
+  handler: async (ctx, { intentionId, state, error }) => {
+    if (await ctx.db.get(intentionId)) await ctx.db.patch(intentionId, { auto: { state, error } });
+  },
 });
 
-export const autoApproveAndRun = internalMutation({
+export const startRun = internalMutation({
   args: { intentionId: v.id("intentions"), planId: v.id("solutionPlans") },
   handler: async (ctx, { intentionId, planId }) => {
     const intention = await ctx.db.get(intentionId);
     const plan = await ctx.db.get(planId);
-    if (!intention || !plan || intention.owner.kind !== "requester"
-      || intention.status !== "approved" || plan.revision !== intention.revision) return;
+    if (!intention || !plan || intention.status !== "approved" || plan.revision !== intention.revision) return;
     const briefId = await ctx.db.insert("searchBriefs", {
       intentionId,
       revision: intention.revision,
@@ -287,152 +267,110 @@ export const autoApproveAndRun = internalMutation({
       blockedTerms: intention.blockedTerms,
       approvedAt: Date.now(),
     });
-    await createRun(ctx, {
-      sessionId: intention.owner.sessionId, intention, briefId, mode: "live", replayOf: null, recordedAt: null, variant: "full",
-    });
+    await createRun(ctx, { intention, briefId });
     await ctx.db.patch(intentionId, { auto: { state: "started", error: null } });
   },
 });
 
-/** Direct entry without pasted context. Same pipeline, no scenario template. */
-export const createDirectIntention = mutation({
-  args: { sessionId: v.id("demoSessions"), card: vIntentionCard },
-  returns: v.id("intentions"),
-  handler: async (ctx, args) => {
-    await requireSession(ctx, args.sessionId);
-    const now = Date.now();
-    return await ctx.db.insert("intentions", {
-      owner: { kind: "requester", sessionId: args.sessionId },
-      memorySourceId: null,
-      scenarioId: null,
-      status: "draft",
-      audience: "network",
-      revision: 1,
-      card: args.card,
-      evidence: [],
-      questions: [],
-      blockedTerms: [],
-      createdAt: now,
-      updatedAt: now,
-    });
+/** Plans and searches again for the intention as it stands, and refreshes its place in member matching. */
+async function restart(ctx: MutationCtx, intentionId: Id<"intentions">): Promise<void> {
+  await ctx.db.patch(intentionId, { auto: { state: "planning", error: null }, updatedAt: Date.now() });
+  await ctx.scheduler.runAfter(0, internal.intentions.autoDiscover, { intentionId });
+  await ctx.scheduler.runAfter(0, internal.matching.indexIntention, { intentionId });
+}
+
+/** Runs one intention's search again. */
+export const searchAgain = mutation({
+  args: { intentionId: v.id("intentions") },
+  handler: async (ctx, { intentionId }) => {
+    const intention = await ownedIntention(ctx, intentionId);
+    if (intention.status !== "approved") throw new ConvexError("Restore this intention before searching again");
+    await restart(ctx, intention._id);
   },
 });
 
 // ---------- Owner view and edits ----------
 
 export const getIntention = query({
-  args: { sessionId: v.id("demoSessions"), intentionId: v.id("intentions") },
-  handler: async (ctx, { sessionId, intentionId }) => {
-    const intention = await ownedIntention(ctx, sessionId, intentionId);
-    const memory = intention.memorySourceId ? await ctx.db.get(intention.memorySourceId) : null;
+  args: { intentionId: v.id("intentions") },
+  handler: async (ctx, { intentionId }) => {
+    const intention = await ownedIntention(ctx, intentionId);
     const plan = await ctx.db
       .query("solutionPlans")
       .withIndex("by_intention_revision", (q) => q.eq("intentionId", intentionId).eq("revision", intention.revision))
       .order("desc")
       .first();
-    const brief = await ctx.db
-      .query("searchBriefs")
-      .withIndex("by_intention_revision", (q) => q.eq("intentionId", intentionId).eq("revision", intention.revision))
-      .order("desc")
-      .first();
-    const runs = await ctx.db
-      .query("runs")
-      .withIndex("by_intention_revision", (q) => q.eq("intentionId", intentionId))
-      .order("desc")
-      .take(10);
     return {
       _id: intention._id,
+      memoryId: intention.memoryId,
       status: intention.status,
       audience: intention.audience,
+      sensitive: intention.sensitive,
       revision: intention.revision,
-      scenarioId: intention.scenarioId,
+      kind: intention.kind,
+      inferred: intention.inferred,
+      basis: intention.basis,
       card: intention.card,
       evidence: intention.evidence,
       questions: intention.questions,
       blockedTerms: intention.blockedTerms,
-      memoryText: memory?.text ?? null,
-      plan: plan && {
-        _id: plan._id,
-        hypotheses: plan.hypotheses,
-        capabilities: plan.capabilities,
-        proposedQueries: plan.proposedQueries,
-        rejectedQueries: plan.rejectedQueries,
-        model: plan.model,
-      },
-      brief,
-      runs: runs.map((r) => ({
-        _id: r._id,
-        mode: r.mode,
-        status: r.status,
-        stage: r.stage,
-        revision: r.revision,
-        stale: r.revision !== intention.revision,
-        startedAt: r.startedAt,
-        recordedAt: r.recordedAt,
-      })),
+      plan: plan && { hypotheses: plan.hypotheses, capabilities: plan.capabilities, proposedQueries: plan.proposedQueries, rejectedQueries: plan.rejectedQueries, model: plan.model },
     };
   },
 });
 
-export const listSessionIntentions = query({
-  args: { sessionId: v.id("demoSessions") },
-  handler: async (ctx, { sessionId }) => {
-    await requireSession(ctx, sessionId);
-    const rows = await ctx.db
-      .query("intentions")
-      .withIndex("by_session", (q) => q.eq("owner.sessionId", sessionId))
-      .order("desc")
-      .take(20);
-    return rows.map((r) => ({ _id: r._id, title: r.card.title, status: r.status, revision: r.revision, updatedAt: r.updatedAt }));
-  },
-});
-
+/** The owner edits a card. The new revision is searched and matched again, and proposals built on the old one are withdrawn. */
 export const updateIntention = mutation({
-  args: {
-    sessionId: v.id("demoSessions"),
-    intentionId: v.id("intentions"),
-    expectedRevision: v.number(),
-    card: vIntentionCard,
-    answeredQuestions: v.optional(v.array(v.string())),
-  },
+  args: { intentionId: v.id("intentions"), expectedRevision: v.number(), card: vIntentionCard, answeredQuestions: v.optional(v.array(v.string())) },
   returns: v.number(),
   handler: async (ctx, args) => {
-    const intention = await ownedIntention(ctx, args.sessionId, args.intentionId);
-    if (intention.revision !== args.expectedRevision) {
-      throw new Error(`This intention changed (revision ${intention.revision}). Reload before editing.`);
-    }
+    const intention = await ownedIntention(ctx, args.intentionId);
+    if (intention.revision !== args.expectedRevision) throw new ConvexError("This intention changed. Reload before editing.");
     const revision = intention.revision + 1;
-    // Edits create a new revision. Earlier runs become stale and approval must be repeated.
+    const sensitive = sensitivityOf(intention.sensitive, args.card);
     await ctx.db.patch(intention._id, {
       card: args.card,
       revision,
-      status: intention.status === "withdrawn" ? "withdrawn" : "draft",
+      sensitive,
+      audience: sensitive ? "private" : intention.audience,
       questions: intention.questions.filter((q) => !(args.answeredQuestions ?? []).includes(q)),
-      updatedAt: Date.now(),
     });
+    await withdrawForIntention(ctx, intention);
+    if (intention.status === "approved") await restart(ctx, intention._id);
     return revision;
   },
 });
 
+/** Hide an intention, withdraw it, or bring it back. A hidden or withdrawn intention leaves matching at once. */
 export const setIntentionStatus = mutation({
-  args: {
-    sessionId: v.id("demoSessions"),
-    intentionId: v.id("intentions"),
-    status: v.union(v.literal("hidden"), v.literal("withdrawn"), v.literal("draft")),
-  },
-  handler: async (ctx, args) => {
-    const intention = await ownedIntention(ctx, args.sessionId, args.intentionId);
-    await ctx.db.patch(intention._id, { status: args.status, updatedAt: Date.now() });
+  args: { intentionId: v.id("intentions"), status: v.union(v.literal("approved"), v.literal("hidden"), v.literal("withdrawn")) },
+  handler: async (ctx, { intentionId, status }) => {
+    const intention = await ownedIntention(ctx, intentionId);
+    if (intention.status === status) return;
+    await ctx.db.patch(intention._id, { status, updatedAt: Date.now() });
+    if (status === "approved") {
+      await restart(ctx, intention._id);
+    } else {
+      await removeFacets(ctx, intention._id);
+      await withdrawForIntention(ctx, intention);
+    }
   },
 });
 
-export const addBlockedTerm = mutation({
-  args: { sessionId: v.id("demoSessions"), intentionId: v.id("intentions"), term: v.string() },
-  handler: async (ctx, args) => {
-    const intention = await ownedIntention(ctx, args.sessionId, args.intentionId);
-    const term = args.term.trim();
-    if (!term) return;
-    await ctx.db.patch(intention._id, { blockedTerms: [...new Set([...intention.blockedTerms, term])] });
+/** Keep an intention to yourself, or open it to member matching. A sensitive intention always stays private. */
+export const setAudience = mutation({
+  args: { intentionId: v.id("intentions"), audience: v.union(v.literal("network"), v.literal("private")) },
+  handler: async (ctx, { intentionId, audience }) => {
+    const intention = await ownedIntention(ctx, intentionId);
+    if (intention.audience === audience) return;
+    if (audience === "network" && intention.sensitive) throw new ConvexError("This intention is about a sensitive topic, so Relay keeps it out of member matching");
+    await ctx.db.patch(intention._id, { audience, updatedAt: Date.now() });
+    if (audience === "private") {
+      await removeFacets(ctx, intention._id);
+      await withdrawForIntention(ctx, intention);
+    } else if (intention.status === "approved") {
+      await restart(ctx, intention._id);
+    }
   },
 });
 
@@ -444,13 +382,12 @@ export const getForPlanning = internalQuery({
 });
 
 /** Solution and search planning from general knowledge. No web search. Queries pass the outbound guard. */
-export async function solutionPlan(ctx: ActionCtx, c: IntentionCard, blockedTerms: string[], threadId: string | null) {
-    const { value } = await modelTask(ctx, { mode: "unrecorded" }, {
-      key: "solution_plan",
-      agent: "requester",
-      threadId,
-      schema: zSolutionPlan,
-      prompt: `Propose ways this person could fulfill their intention, and who could help. Use general knowledge. Do not assume any website exists.
+export async function solutionPlan(ctx: ActionCtx, c: IntentionCard, blockedTerms: string[]) {
+  const { value } = await modelTask(ctx, {
+    key: "solution_plan",
+    agent: "requester",
+    schema: zSolutionPlan,
+    prompt: `Propose ways this person could fulfill their intention, and who could help. Use general knowledge. Do not assume any website exists.
 
 Intention:
 - Aim: ${c.aim}
@@ -465,56 +402,27 @@ If the intention is an offer (something the person could give), the ways forward
 Return:
 - hypotheses: 2 to 5 distinct ways forward. Mark each as a public resource (an existing service, group, listing, event, open request, or project), a member connection (a person who could work with them), or either.
 - capabilities: 1 to 4 counterpart roles or capabilities. memberQuery describes the intention such a member would have written, e.g. "composer with unfinished melodies looking for a lyricist".
-- publicQueries: 3 to 6 web queries that would find current public evidence for these hypotheses: real collaboration requests, groups, services, events, issues, or listings. Build them only from these approved topics and generic words: ${c.topics.join(", ")}. Never include names, emails, street addresses, or private details. A city name is allowed only if it appears in a hard constraint.
-- peopleQueries: 0 to 2 social media searches (X, TikTok, Reddit, Instagram, Facebook, LinkedIn), phrased the way the right person would post. For a need, find people who have the experience. For an offer, find people asking for exactly this help, e.g. "anyone know someone who washes cars at home paid". Use them when talking to someone who has done it would help, such as a recent traveler or someone who solved the same problem. Same privacy rules.`,
-    });
-    const rejectedQueries: { query: string; reason: string }[] = [];
-    const proposedQueries: string[] = [];
-    // A blocked term is removed from the query. The query is kept if what remains passes the guard.
-    const scrub = (q: string) => {
-      let out = q;
-      for (const t of blockedTerms) out = out.replace(new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi"), " ");
-      out = out.replace(/\s+/g, " ").trim();
-      return out.split(" ").length >= 3 && !guardQuery(out, blockedTerms) ? out : null;
-    };
-    for (const q of value.publicQueries) {
-      const reason = guardQuery(q, blockedTerms);
-      const kept = reason ? scrub(q) : q;
-      if (kept) proposedQueries.push(kept);
-      else rejectedQueries.push({ query: q, reason: reason! });
-    }
-    const peopleQueries = value.peopleQueries.map((q) => (guardQuery(q, blockedTerms) ? scrub(q) : q)).filter((q): q is string => !!q);
+- publicQueries: 3 to 6 web queries that would find current public evidence for these hypotheses: real collaboration requests, groups, services, events, issues, or listings. Build them only from these topics and generic words: ${c.topics.join(", ")}. Never include names, emails, street addresses, or private details. A city name is allowed only if it appears in a hard constraint.
+- peopleQueries: 0 to 2 social media searches (X, TikTok, Reddit, Instagram, Facebook, LinkedIn), phrased the way the right person would post. For a need, find people who have the experience. For an offer, find people asking for exactly this help. Same privacy rules.`,
+  });
+  const rejectedQueries: { query: string; reason: string }[] = [];
+  const proposedQueries: string[] = [];
+  // A blocked term is removed from the query. The query is kept if what remains passes the guard.
+  const scrub = (q: string) => {
+    let out = q;
+    for (const t of blockedTerms) out = out.replace(new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi"), " ");
+    out = out.replace(/\s+/g, " ").trim();
+    return out.split(" ").length >= 3 && !guardQuery(out, blockedTerms) ? out : null;
+  };
+  for (const q of value.publicQueries) {
+    const reason = guardQuery(q, blockedTerms);
+    const kept = reason ? scrub(q) : q;
+    if (kept) proposedQueries.push(kept);
+    else rejectedQueries.push({ query: q, reason: reason! });
+  }
+  const peopleQueries = value.peopleQueries.map((q) => (guardQuery(q, blockedTerms) ? scrub(q) : q)).filter((q): q is string => !!q);
   return { value, proposedQueries, rejectedQueries, peopleQueries };
 }
-
-/**
- * The LLM proposes ways forward, counterpart capabilities, and public queries for one revision.
- * This runs before approval so the person approves the exact queries that will leave the app.
- */
-export const planSolutions = action({
-  args: { sessionId: v.id("demoSessions"), intentionId: v.id("intentions"), revision: v.number() },
-  returns: v.id("solutionPlans"),
-  handler: async (ctx, args): Promise<Id<"solutionPlans">> => {
-    await requireSessionInAction(ctx, args.sessionId);
-    const intention: Doc<"intentions"> | null = await ctx.runQuery(internal.intentions.getForPlanning, { intentionId: args.intentionId });
-    if (!intention || intention.owner.kind !== "requester" || intention.owner.sessionId !== args.sessionId) {
-      throw new Error("Intention not found in this session");
-    }
-    if (intention.revision !== args.revision) throw new Error("This intention has a newer revision");
-    const threadId = await newThread(ctx, `Solution plan: ${intention.card.title}`);
-    const { value, proposedQueries, rejectedQueries } = await solutionPlan(ctx, intention.card, intention.blockedTerms, threadId);
-    return await ctx.runMutation(internal.intentions.insertPlan, {
-      intentionId: args.intentionId,
-      revision: args.revision,
-      hypotheses: value.hypotheses,
-      capabilities: value.capabilities,
-      proposedQueries,
-      rejectedQueries,
-      model: modelName(),
-      threadId,
-    });
-  },
-});
 
 export const insertPlan = internalMutation({
   args: {
@@ -523,54 +431,10 @@ export const insertPlan = internalMutation({
     hypotheses: v.array(v.object({ solution: v.string(), path: v.union(v.literal("public_resource"), v.literal("member_connection"), v.literal("either")), rationale: v.string() })),
     capabilities: v.array(v.object({ capability: v.string(), rationale: v.string(), memberQuery: v.string() })),
     proposedQueries: v.array(v.string()),
-    peopleQueries: v.optional(v.array(v.string())),
+    peopleQueries: v.array(v.string()),
     rejectedQueries: v.array(v.object({ query: v.string(), reason: v.string() })),
     model: v.string(),
-    threadId: v.string(),
   },
   returns: v.id("solutionPlans"),
-  handler: async (ctx, args) =>
-    ctx.db.insert("solutionPlans", { ...args, promptVersion: PROMPT_VERSION, createdAt: Date.now() }),
+  handler: async (ctx, args) => ctx.db.insert("solutionPlans", { ...args, promptVersion: PROMPT_VERSION, createdAt: Date.now() }),
 });
-
-// ---------- Approval ----------
-
-export const approveIntention = mutation({
-  args: {
-    sessionId: v.id("demoSessions"),
-    intentionId: v.id("intentions"),
-    expectedRevision: v.number(),
-    planId: v.id("solutionPlans"),
-    sharedTopics: v.array(v.string()),
-    initialQueries: v.array(v.string()),
-    allowExpansion: v.boolean(),
-  },
-  returns: v.id("searchBriefs"),
-  handler: async (ctx, args) => {
-    const intention = await ownedIntention(ctx, args.sessionId, args.intentionId);
-    if (intention.revision !== args.expectedRevision) throw new Error("This intention changed. Review the new revision first.");
-    if (intention.status === "withdrawn") throw new Error("A withdrawn intention cannot be approved");
-    const plan = await ctx.db.get(args.planId);
-    if (!plan || plan.intentionId !== intention._id || plan.revision !== intention.revision) {
-      throw new Error("The solution plan belongs to a different revision");
-    }
-    const queries = args.initialQueries.map((q) => q.trim()).filter(Boolean);
-    if (queries.length < 1 || queries.length > 6) throw new Error("Approve between one and six public queries");
-    for (const q of [...queries, ...args.sharedTopics]) {
-      const reason = guardQuery(q, intention.blockedTerms);
-      if (reason) throw new Error(`"${q}" cannot leave the app: ${reason}`);
-    }
-    await ctx.db.patch(intention._id, { status: "approved", updatedAt: Date.now() });
-    return await ctx.db.insert("searchBriefs", {
-      intentionId: intention._id,
-      revision: intention.revision,
-      planId: plan._id,
-      sharedTopics: args.sharedTopics,
-      initialQueries: queries,
-      allowExpansion: args.allowExpansion,
-      blockedTerms: intention.blockedTerms,
-      approvedAt: Date.now(),
-    });
-  },
-});
-
