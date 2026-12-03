@@ -36,7 +36,9 @@ export function SignInErrors() {
 export function useViewer() {
   const { isLoading, isAuthenticated } = useConvexAuth();
   const viewer = useQuery(api.members.viewer, isAuthenticated ? {} : "skip");
-  if (isLoading || (isAuthenticated && !viewer)) return { status: "loading" as const, viewer: null };
+  // undefined means the query is still loading. null means the server found no account behind this session,
+  // as after the account was deleted in another tab, so the visitor is treated as signed out.
+  if (isLoading || (isAuthenticated && viewer === undefined)) return { status: "loading" as const, viewer: null };
   if (!isAuthenticated || !viewer) return { status: "signedOut" as const, viewer: null };
   return { status: viewer.member ? ("member" as const) : ("notMember" as const), viewer };
 }

@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils";
 const MAX_CHARS = 4000;
 const PAGE = 30;
 
-type Conversation = FunctionReturnType<typeof api.chat.getConversation>;
+type Conversation = NonNullable<FunctionReturnType<typeof api.chat.getConversation>>;
 
 // The conversation id is read from the URL on the client, so the boundary lets the shell prerender.
 export default function Page() {
@@ -35,7 +35,8 @@ export default function Page() {
 function ConversationView() {
   const { conversationId } = useParams<{ conversationId: Id<"conversations"> }>();
   const conversation = useQuery(api.chat.getConversation, { conversationId });
-  const { results, status, loadMore } = usePaginatedQuery(api.chat.listMessages, { conversationId }, { initialNumItems: PAGE });
+  // The address can hold any text. Messages are asked for only once the conversation is known to exist.
+  const { results, status, loadMore } = usePaginatedQuery(api.chat.listMessages, conversation ? { conversationId } : "skip", { initialNumItems: PAGE });
   const markRead = useMutation(api.chat.markRead);
   const [safety, setSafety] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
@@ -46,9 +47,10 @@ function ConversationView() {
   const newestIncomingId = results.find((m) => !m.mine)?._id;
 
   // Opening the conversation reads it, and so does a message that arrives while it is open.
+  const found = !!conversation;
   useEffect(() => {
-    void markRead({ conversationId }).catch(() => {});
-  }, [conversationId, newestIncomingId, markRead]);
+    if (found) void markRead({ conversationId }).catch(() => {});
+  }, [found, conversationId, newestIncomingId, markRead]);
 
   useEffect(() => {
     const el = scroller.current;
@@ -63,6 +65,17 @@ function ConversationView() {
   }, [results.length, status]);
 
   if (conversation === undefined) return <PageSpinner />;
+  if (conversation === null) {
+    return (
+      <div className="pt-6">
+        <h1 className="text-[22px] leading-tight font-extrabold tracking-[-0.015em]">This conversation is not available</h1>
+        <p className="mt-2 text-[15px] text-muted-foreground">It may have been removed, or the link is wrong.</p>
+        <Link href="/chat" className="mt-5 inline-flex h-10 items-center rounded-full bg-[var(--relay-purple)] px-4 text-[14px] font-bold text-[var(--ink)] hover:bg-[var(--relay-purple)]/80">
+          All conversations
+        </Link>
+      </div>
+    );
+  }
   const { other } = conversation;
 
   return (

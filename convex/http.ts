@@ -10,6 +10,7 @@ import type { Id } from "./_generated/dataModel";
 import { CHANGE_SIGNAL } from "./members";
 
 const PROTOCOL_VERSION = "2025-06-18";
+const MAX_BATCH = 10;
 
 const INSTRUCTIONS =
   "Relay introduces the user to other people who can help them, or whom they can help. " +
@@ -148,7 +149,8 @@ const ANSWER_TEXT: Record<string, string> = {
   second_pending: "Accepted. Relay is now asking the other person. Nothing is shared with them unless they accept too.",
   connected: "Both accepted. Call get_updates for the other person's name and the chat link.",
   declined: "Declined. The other person is not told who declined.",
-  withdrawn: "This introduction is no longer available, because one of the intentions behind it changed.",
+  withdrawn: "This introduction is no longer available. An intention behind it changed, or the other person is not taking introductions right now.",
+  expired: "This proposal passed its answer date and is closed.",
 };
 
 async function waitingLine(ctx: ActionCtx, userId: Id<"users">): Promise<string> {
@@ -165,13 +167,17 @@ const mcp = httpAction(async (ctx, request) => {
   } catch {
     return json(rpcError(null, -32700, "Parse error"), 400);
   }
-  const batch = Array.isArray(body) ? body : [body];
-  const clientName = batch.map((r) => (r.params?.clientInfo as { name?: string } | undefined)?.name).find((n) => typeof n === "string") ?? null;
+  const batch = (Array.isArray(body) ? body : [body]) as unknown[];
+  // Every entry must be a JSON-RPC request object, and one call carries a few of them at most.
+  const wellFormed = batch.length > 0 && batch.length <= MAX_BATCH && batch.every((r) => typeof r === "object" && r !== null && typeof (r as RpcRequest).method === "string");
+  if (!wellFormed) return json(rpcError(null, -32600, `Send one JSON-RPC request, or up to ${MAX_BATCH} in an array`), 400);
+  const requests = batch as RpcRequest[];
+  const clientName = requests.map((r) => (r.params?.clientInfo as { name?: string } | undefined)?.name).find((n) => typeof n === "string") ?? null;
   const userId: Id<"users"> | null = key ? await ctx.runMutation(internal.agentAccess.memberForKey, { key, agent: clientName?.slice(0, 40) ?? null }) : null;
   if (!userId) return json(rpcError(null, -32001, "Unknown or missing Relay key. Create one on the Relay connect page."), 401);
 
   const responses = [];
-  for (const req of batch) {
+  for (const req of requests) {
     if (req.id === undefined || req.method.startsWith("notifications/")) continue; // notifications get no response
     try {
       responses.push({ jsonrpc: "2.0", id: req.id, result: await handle(req) });
@@ -200,7 +206,8 @@ const mcp = httpAction(async (ctx, request) => {
         try {
           return await callTool(ctx, userId!, name, (req.params?.arguments ?? {}) as Record<string, unknown>);
         } catch (e) {
-          if (!(e instanceof ConvexError)) console.error(`Relay tool ${name} failed`, e);
+          // Only the kind of error is logged. A model or network error can carry the request, which holds memory text.
+          if (!(e instanceof ConvexError)) console.error(`Relay tool ${name} failed: ${(e as Error)?.name ?? "error"}`);
           return text(failure(e), true);
         }
       }

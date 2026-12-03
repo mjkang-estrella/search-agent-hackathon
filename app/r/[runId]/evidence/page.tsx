@@ -6,6 +6,7 @@ import { Postmark, UnknownTag } from "@/components/stamps";
 import { useRun } from "@/components/run-context";
 import { cn } from "@/lib/utils";
 import { clockTime, hostOf, seconds } from "@/lib/format";
+import { publicHttpUrl } from "@/lib/people";
 
 /** The record of one search: what it used, every public condition with its quote, and every source. */
 export default function Evidence() {
@@ -55,7 +56,7 @@ export default function Evidence() {
               {view.opportunities.map((o) => (
                 <li key={o._id} className="border-b border-[var(--line)] px-5 py-3 last:border-b-0">
                   <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-                    <a href={o.url} target="_blank" rel="noreferrer" className="font-semibold text-[var(--airmail)] hover:underline">
+                    <a href={publicHttpUrl(o.url) ?? undefined} target="_blank" rel="noreferrer" className="font-semibold text-[var(--airmail)] hover:underline">
                       {o.title} <ExternalLink aria-hidden className="inline size-3.5" />
                     </a>
                     <span className="text-xs text-muted-foreground">
@@ -114,7 +115,7 @@ export default function Evidence() {
                 return (
                   <tr key={s._id} className="border-b border-[var(--line)] last:border-b-0">
                     <td className="max-w-[420px] px-5 py-1.5">
-                      <a href={s.url} target="_blank" rel="noreferrer" className="block truncate font-semibold hover:text-[var(--airmail)]">
+                      <a href={publicHttpUrl(s.url) ?? undefined} target="_blank" rel="noreferrer" className="block truncate font-semibold hover:text-[var(--airmail)]">
                         {s.title || hostOf(s.url)}
                       </a>
                       <span className="block truncate text-muted-foreground">

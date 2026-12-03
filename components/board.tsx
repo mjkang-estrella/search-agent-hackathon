@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { errorText, shortDate } from "@/lib/format";
 import { SEARCH_STEPS, searchStep } from "@/lib/search-steps";
 import { cn } from "@/lib/utils";
+import { publicHttpUrl } from "@/lib/people";
 
 type BoardData = NonNullable<FunctionReturnType<typeof api.board.get>>;
 type Memory = BoardData["memories"][number];
@@ -641,9 +642,14 @@ function WayCard({ way: w }: { way: Way }) {
         <button className="inline-flex min-h-10 items-center gap-1 text-[13px] font-semibold text-muted-foreground hover:text-foreground" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? "Less" : "Details"}<ChevronDown aria-hidden className={cn("size-3.5 transition-transform", open && "rotate-180")} />
         </button>
-        {w.source && !w.member ? (
+        {w.member ? (
+          <Link href="/inbox" className="inline-flex h-10 shrink-0 items-center gap-1 rounded-full bg-[var(--relay-lavender)] px-4 text-[14px] font-bold text-[var(--relay-purple-strong)] transition hover:bg-[var(--relay-purple)]">
+            Open in inbox
+          </Link>
+        ) : null}
+        {w.source && !w.member && publicHttpUrl(w.source.url) ? (
           <a
-            href={w.source.url}
+            href={publicHttpUrl(w.source.url)!}
             target="_blank"
             rel="noreferrer"
             className="inline-flex h-10 shrink-0 items-center gap-1 rounded-full bg-[var(--relay-lavender)] px-4 text-[14px] font-bold text-[var(--relay-purple-strong)] transition hover:bg-[var(--relay-purple)]"

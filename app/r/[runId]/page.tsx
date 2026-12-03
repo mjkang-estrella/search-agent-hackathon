@@ -131,7 +131,7 @@ export default function FollowDiscovery() {
             {view.candidates.map((c) => (
               <li key={c._id} className="flex items-center justify-between gap-3 text-[13px]">
                 <span className="min-w-0 truncate font-semibold">{c.label}</span>
-                <CandidateStatus status={c.status} outcome={c.counterpart?.outcome} />
+                <CandidateStatus status={c.status} outcome={c.outcome ?? undefined} />
               </li>
             ))}
           </ul>

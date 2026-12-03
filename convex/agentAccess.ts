@@ -3,7 +3,7 @@ import { ConvexError, v } from "convex/values";
 import { internalMutation, mutation, query } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { safeWebhookUrl } from "../lib/rules";
-import { isMember, requireMember } from "./members";
+import { isMember, requireMember, requireMemberId } from "./members";
 import { newToken, sha256Hex } from "./secrets";
 
 function connectorUrl(): string {
@@ -97,5 +97,9 @@ export const clearWebhook = mutation({
 
 export const setWebhookForAgent = internalMutation({
   args: { userId: v.id("users"), url: v.string(), secret: v.union(v.string(), v.null()) },
-  handler: async (ctx, { userId, url, secret }) => saveWebhook(ctx, userId, url, secret),
+  handler: async (ctx, { userId, url, secret }) => {
+    // The connector checked the key when the request arrived. The account may have been deleted since.
+    await requireMemberId(ctx, userId);
+    await saveWebhook(ctx, userId, url, secret);
+  },
 });

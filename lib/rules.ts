@@ -48,6 +48,12 @@ export function guardQuery(query: string, blockedTerms: string[]): string | null
   return null;
 }
 
+/** True when the text contains the term as a whole word or phrase, ignoring case and typographic variants. */
+export function mentions(text: string, term: string): boolean {
+  const t = normalizeText(term);
+  return t.length >= 2 && new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegExp(t)}(?![\\p{L}\\p{N}])`, "u").test(normalizeText(text));
+}
+
 function escapeRegExp(s: string) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -141,11 +147,37 @@ export function mostlyLatin(text: string): boolean {
   return latin / letters.length >= 0.7;
 }
 
-const PRIVATE_HOST = /^(localhost|.*\.local|.*\.internal|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[|::)/i;
+const PRIVATE_NAME = /^(localhost|.*\.local|.*\.internal|.*\.localhost)$/i;
+
+/** True when an IPv4 or IPv6 address is loopback, private, link-local, carrier-grade NAT, multicast, or reserved. */
+export function privateAddress(ip: string): boolean {
+  const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b, c] = [Number(v4[1]), Number(v4[2]), Number(v4[3])];
+    return (
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) || // protocol assignments and a documentation range
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) || // documentation ranges, never routed
+      (a === 203 && b === 0 && c === 113)
+    );
+  }
+  const v6 = ip.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!v6.includes(":")) return true; // not an address Relay understands
+  const mapped = v6.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (mapped) return privateAddress(mapped[1]);
+  // Unspecified, loopback, IPv4-mapped in hex, unique local, link-local, and multicast.
+  return v6 === "::" || v6 === "::1" || v6.startsWith("::ffff:") || /^f[cd]/.test(v6) || /^fe[89ab]/.test(v6) || v6.startsWith("ff");
+}
 
 /**
  * Check a webhook URL a member or their agent supplied. Returns null when Relay may call it, or the reason it may not.
  * Relay sends it an authorization key, so it must be HTTPS, and it must not point at a private network.
+ * This check reads the URL only. convex/delivery.ts also checks the addresses the name resolves to before each call.
  */
 export function safeWebhookUrl(url: string): string | null {
   let u: URL;
@@ -156,9 +188,47 @@ export function safeWebhookUrl(url: string): string | null {
   }
   if (u.protocol !== "https:") return "The webhook must use https";
   if (u.username || u.password) return "The webhook URL must not contain a username or password";
-  if (PRIVATE_HOST.test(u.hostname) || !u.hostname.includes(".")) return "The webhook must be a public address";
+  const host = u.hostname.replace(/\.$/, ""); // a trailing dot names the same host
+  const literal = /^[\d.]+$/.test(host) || host.startsWith("[");
+  if (PRIVATE_NAME.test(host) || !host.includes(".") || (literal && privateAddress(host))) return "The webhook must be a public address";
   if (url.length > 2000) return "The webhook URL is too long";
   return null;
+}
+
+const ID_EMAIL = /[\w.+-]+@[\w-]+\.[\w.-]+/g;
+const ID_LINK = /\b(?:https?:\/\/|www\.)\S+/gi;
+const ID_HANDLE = /(?<![\w@.])@\w{2,}/g; // emails are removed first, so what is left with an @ is a handle
+const ID_PHONE = /\+?\d[\d\s().-]{7,}\d/g; // removed when it holds eight or more digits and is not a range of years
+const YEAR_RANGE = /^(19|20)\d{2}\s*[-.]?\s*(19|20)\d{2}$/;
+
+// Chinese, Japanese, Korean, and Thai are written without spaces between words, so a name in one of these scripts
+// has no boundary to look for, and a Latin term can sit directly against their letters.
+const UNSPACED = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}";
+const WORD_CHAR = `(?![${UNSPACED}])[\\p{L}\\p{N}]`;
+
+/** Matches a term as a whole word. A term in an unspaced script is matched wherever it occurs. */
+function wholeTerm(term: string, flags: string): RegExp {
+  const body = escapeRegExp(term);
+  return new RegExp(new RegExp(`[${UNSPACED}]`, "u").test(term) ? body : `(?<!${WORD_CHAR})${body}(?!${WORD_CHAR})`, flags);
+}
+
+/**
+ * Removes what could identify a member from text another member reads before both accept: emails, links,
+ * handles, phone numbers, and the terms given, such as the member's name and the names their agent marked as private.
+ */
+export function scrubIdentifiers(text: string, terms: string[] = [], exactCase: string[] = []): string {
+  let out = text.replace(ID_EMAIL, "[removed]").replace(ID_LINK, "[removed]").replace(ID_HANDLE, "[removed]").replace(ID_PHONE, (m) => (m.replace(/\D/g, "").length >= 8 && !YEAR_RANGE.test(m.trim()) ? "[removed]" : m));
+  for (const term of terms) {
+    const t = term.trim();
+    if (t.length < 3) continue;
+    out = out.replace(wholeTerm(t, "giu"), "[removed]");
+  }
+  // A single name can also be an everyday word, such as Will or Grace, so it is removed only as written.
+  for (const term of exactCase) {
+    const t = term.trim();
+    if (t.length >= 2) out = out.replace(wholeTerm(t, "gu"), "[removed]");
+  }
+  return out;
 }
 
 const SENSITIVE_PATTERNS: [category: string, pattern: RegExp][] = [

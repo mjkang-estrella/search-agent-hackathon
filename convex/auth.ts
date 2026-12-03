@@ -7,6 +7,7 @@ import { setupGoogle, vGoogleProfile } from "@convex-dev/auth/methods/google/ser
 import { components, internal } from "./_generated/api";
 import { internalMutation, type MutationCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
+import { adminEmails } from "./members";
 
 const auth = setupConvexAuth({ component: components.auth, sessionMaxLifetimeSeconds: 90 * 24 * 60 * 60 });
 export const { signOut, refreshSession, isAuthenticated } = auth;
@@ -46,10 +47,6 @@ function profileOf(method: Method) {
   };
 }
 
-function adminEmails(): string[] {
-  return (process.env.RELAY_ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
-}
-
 async function userWithEmail(ctx: MutationCtx, email: string | undefined): Promise<Id<"users"> | null> {
   if (!email) return null;
   return (await ctx.db.query("users").withIndex("by_email", (q) => q.eq("email", email)).first())?._id ?? null;
@@ -70,12 +67,14 @@ export const syncProfile = internalMutation({
     const user = await ctx.db.get(userId);
     if (!user) return null;
     const profile = profileOf(method);
-    const admin = !!profile.email && adminEmails().includes(profile.email);
+    const email = profile.email ?? user.email;
+    const admin = !!email && adminEmails().includes(email);
     await ctx.db.patch(userId, {
       name: profile.name ?? user.name,
-      email: profile.email ?? user.email,
+      email,
       image: profile.image ?? user.image,
-      ...(admin && !user.removedAt ? { role: "admin" as const, joinedAt: user.joinedAt ?? Date.now() } : {}),
+      // The list grants the admin role and takes it away. A former admin stays a member.
+      ...(admin && !user.removedAt ? { role: "admin" as const, joinedAt: user.joinedAt ?? Date.now() } : user.role === "admin" ? { role: "member" as const } : {}),
     });
     return null;
   },

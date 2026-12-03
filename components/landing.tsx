@@ -1,11 +1,11 @@
 "use client";
 
-import { useMutation } from "convex/react";
+import { useAction, useMutation } from "convex/react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Loader2 } from "lucide-react";
 import { api } from "@/convex/_generated/api";
-import { SignInButtons, SignOutButton } from "@/components/account";
+import { SignInButtons, SignOutButton, useSignOut } from "@/components/account";
 import { useBusy } from "@/components/actions";
 import { SiteHeader } from "@/components/shell";
 import { Button } from "@/components/ui/button";
@@ -62,6 +62,40 @@ export function Landing() {
   );
 }
 
+/**
+ * Deletes the account of someone who is signed in but not a member. A person an admin removed, or whose
+ * deletion stopped partway, has no Settings page, so this is where they finish it.
+ */
+function DeleteAccountLink() {
+  const remove = useAction(api.account.deleteAccount);
+  const signOut = useSignOut();
+  const [asked, setAsked] = useState(false);
+  const [busy, run] = useBusy();
+
+  async function confirm() {
+    if (await run(() => remove({}))) await signOut().catch(() => {});
+  }
+
+  if (!asked) {
+    return (
+      <button type="button" onClick={() => setAsked(true)} className="mt-8 text-[13px] font-semibold text-muted-foreground underline underline-offset-2 hover:text-foreground">
+        Delete my account
+      </button>
+    );
+  }
+  return (
+    <div className="mt-8 grid gap-2.5 rounded-xl border bg-card p-4">
+      <p className="text-[14px] leading-relaxed">This deletes everything Relay holds about you. It cannot be undone.</p>
+      <div className="flex flex-wrap gap-2.5">
+        <Button variant="destructive" className="h-10 rounded-full px-4 font-bold" disabled={busy} onClick={() => void confirm()}>
+          {busy ? <Loader2 aria-hidden className="size-4 animate-spin" /> : null} Delete my account
+        </Button>
+        <Button variant="outline" className="h-10 rounded-full bg-card px-4 font-bold" disabled={busy} onClick={() => setAsked(false)}>Cancel</Button>
+      </div>
+    </div>
+  );
+}
+
 /** Shown to someone who signed in without an invite: a field for the invite link, and sign out. */
 export function InviteOnly({ name }: { name: string | null }) {
   const redeem = useMutation(api.members.redeemInvite);
@@ -102,6 +136,7 @@ export function InviteOnly({ name }: { name: string | null }) {
             <SignOutButton className="h-11" />
           </div>
         </form>
+        <DeleteAccountLink />
       </main>
     </div>
   );

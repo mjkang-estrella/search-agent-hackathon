@@ -39,8 +39,9 @@ test("the two connected members can chat, and nobody else can read it", async ()
 
   const cy = await member(t, "Cy");
   const asCy = t.withIdentity({ subject: cy });
-  await assert.rejects(asCy.query(api.chat.getConversation, { conversationId }), /not found/);
-  await assert.rejects(asCy.query(api.chat.listMessages, { conversationId, paginationOpts: { numItems: 10, cursor: null } }), /not found/);
+  assert.equal(await asCy.query(api.chat.getConversation, { conversationId }), null);
+  assert.equal(await asCy.query(api.chat.getConversation, { conversationId: "not-an-id" }), null);
+  assert.deepEqual((await asCy.query(api.chat.listMessages, { conversationId, paginationOpts: { numItems: 10, cursor: null } })).page, []);
   await assert.rejects(asCy.mutation(api.chat.sendMessage, { conversationId, text: "hello" }), /not found/);
 });
 
@@ -58,7 +59,7 @@ test("a report blocks the pair, closes the chat, and reaches the admin with the 
   await asAda.mutation(api.chat.reportMember, { conversationId, reason: "Spam instead of the introduction" });
 
   await assert.rejects(asBen.mutation(api.chat.sendMessage, { conversationId, text: "hello?" }), /closed/);
-  assert.equal((await asAda.query(api.chat.getConversation, { conversationId })).closedByYou, true);
+  assert.equal((await asAda.query(api.chat.getConversation, { conversationId }))!.closedByYou, true);
 
   // Blocked pairs are never matched again, whichever intention is involved.
   const again = await matchedRun(t, await intention(t, ben, "Find a lyricist", { kind: "need" }), await intention(t, ada, "Write lyrics", { kind: "offer" }));
@@ -73,4 +74,17 @@ test("a report blocks the pair, closes the chat, and reaches the admin with the 
   assert.deepEqual(report.messages.map((m) => [m.fromReported, m.text]), [[true, "Buy my course"]]);
   await asAdmin.mutation(api.chat.resolveReport, { reportId: report._id });
   assert.deepEqual(await asAdmin.query(api.chat.listReports, {}), []);
+});
+
+test("nobody can write to a member who was removed", async () => {
+  const t = backend();
+  const { ben, conversationId, asAda } = await connected(t);
+  const admin = await member(t, "Admin", { role: "admin" });
+  await t.withIdentity({ subject: admin }).mutation(api.members.removeMember, { userId: ben });
+  const view = (await asAda.query(api.chat.getConversation, { conversationId }))!;
+  assert.equal(view.other.left, true);
+  assert.equal(view.closed, true);
+  assert.equal((await asAda.query(api.chat.listConversations, {}))[0].closed, true, "the list says so too");
+  await assert.rejects(asAda.mutation(api.chat.sendMessage, { conversationId, text: "Still there?" }), /no longer on Relay/);
+  assert.equal((await t.run((ctx) => ctx.db.query("updates").withIndex("by_user_seen_at", (q) => q.eq("userId", ben).eq("seenAt", null)).collect())).filter((u) => u.kind === "message").length, 0);
 });

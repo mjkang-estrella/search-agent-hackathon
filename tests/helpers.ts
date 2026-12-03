@@ -13,6 +13,7 @@ const modules = {
   "./chat.ts": () => import("../convex/chat"),
   "./delivery.ts": () => import("../convex/delivery"),
   "./discovery.ts": () => import("../convex/discovery"),
+  "./http.ts": () => import("../convex/http"),
   "./ideas.ts": () => import("../convex/ideas"),
   "./intentions.ts": () => import("../convex/intentions"),
   "./matching.ts": () => import("../convex/matching"),
@@ -27,6 +28,7 @@ const modules = {
  * a test runs the scheduled function it cares about by calling it.
  */
 export function backend() {
+  process.env.RELAY_ADMIN_EMAILS = "admin@example.com";
   mock.timers.reset();
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const t = convexTest(schema, modules);
@@ -55,11 +57,11 @@ export async function intention(
   t: Backend,
   userId: Id<"users">,
   title: string,
-  over: { kind?: "need" | "offer"; audience?: "network" | "private"; status?: "approved" | "hidden"; card?: Partial<IntentionCard> } = {},
+  over: { kind?: "need" | "offer"; audience?: "network" | "private"; status?: "approved" | "hidden"; card?: Partial<IntentionCard>; blockedTerms?: string[] } = {},
 ): Promise<Id<"intentions">> {
   return t.run((ctx) => ctx.db.insert("intentions", {
     userId, memoryId: null, status: over.status ?? "approved", audience: over.audience ?? "network", sensitive: null, revision: 1,
-    card: card(title, over.card), evidence: [], questions: [], blockedTerms: [], kind: over.kind ?? "need", inferred: false, basis: null,
+    card: card(title, over.card), evidence: [], questions: [], blockedTerms: over.blockedTerms ?? [], kind: over.kind ?? "need", inferred: false, basis: null,
     auto: { state: "started", error: null }, createdAt: 1, updatedAt: 1,
   }));
 }
@@ -88,7 +90,7 @@ export async function matchedRun(
     });
     const outcome = over.outcome === undefined ? "compatible" : over.outcome;
     const candidateId = await ctx.db.insert("candidates", {
-      runId, intentionId: theirs, userId: b.userId, retrievedBy: ["aim"], similarity: 0.8,
+      runId, intentionId: theirs, userId: b.userId, intentionRevision: b.revision, retrievedBy: ["aim"], similarity: 0.8,
       networkCard: { title: b.card.title, aim: b.card.aim, blocker: b.card.blocker, contributions: b.card.contributions, timing: b.card.timing, hardConstraints: [], softConstraints: [] },
       requesterCheck: { relevant: true, reasons: [], constraintResults: [] },
       counterpart: outcome ? { outcome, sharedNote: "Their agent says this fits.", questions: [] } : null,

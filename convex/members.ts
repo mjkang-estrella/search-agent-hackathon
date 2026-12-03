@@ -2,7 +2,7 @@
 import { ConvexError, v } from "convex/values";
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { internalQuery, mutation, query, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
-import { internal } from "./_generated/api";
+import { components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { applySignal, levelOf, LEVELS, type Signal } from "../lib/proactiveness";
 import { newToken, sha256Hex } from "./secrets";
@@ -26,9 +26,19 @@ export async function requireMember(ctx: QueryCtx): Promise<Doc<"users">> {
   return user;
 }
 
+/** The emails that may act as admins, from RELAY_ADMIN_EMAILS. */
+export function adminEmails(): string[] {
+  return (process.env.RELAY_ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+}
+
+/** An admin is a member whose email is on the list right now. Taking an email off the list ends their access at once. */
+export function isAdmin(user: Doc<"users"> | null): boolean {
+  return isMember(user) && user?.role === "admin" && !!user.email && adminEmails().includes(user.email);
+}
+
 export async function requireAdmin(ctx: QueryCtx): Promise<Doc<"users">> {
   const user = await requireMember(ctx);
-  if (user.role !== "admin") throw new ConvexError("Only an admin can do this");
+  if (!isAdmin(user)) throw new ConvexError("Only an admin can do this");
   return user;
 }
 
@@ -59,7 +69,7 @@ export const viewer = query({
       email: user.email ?? null,
       image: user.image ?? null,
       member: isMember(user),
-      admin: isMember(user) && user.role === "admin",
+      admin: isAdmin(user),
       proactiveness: { level: level.level, name: level.name, description: level.description },
     };
   },
@@ -164,28 +174,36 @@ export const listMembers = query({
   handler: async (ctx) => {
     await requireAdmin(ctx);
     const rows = await ctx.db.query("users").withIndex("by_joined", (q) => q.gt("joinedAt", 0)).order("desc").take(500);
-    return rows.map((u) => ({ _id: u._id, name: u.name ?? null, email: u.email ?? null, role: u.role ?? "member", joinedAt: u.joinedAt!, removed: u.removedAt !== undefined }));
+    return rows.map((u) => ({ _id: u._id, name: u.name ?? null, email: u.email ?? null, role: isAdmin(u) ? "admin" as const : "member" as const, joinedAt: u.joinedAt!, removed: u.banned === true }));
   },
 });
 
-/** Removes a member. Their intentions leave matching, and their open proposals are withdrawn. */
+/** Removes a member. They are signed out, their intentions leave matching, and their open proposals are withdrawn. */
 export const removeMember = mutation({
   args: { userId: v.id("users") },
   handler: async (ctx, { userId }) => {
     const admin = await requireAdmin(ctx);
     if (userId === admin._id) throw new ConvexError("An admin cannot remove their own account here");
     const user = await ctx.db.get(userId);
-    if (!user || user.removedAt !== undefined) return;
-    await ctx.db.patch(userId, { removedAt: Date.now() });
+    if (!user || user.banned) return;
+    // A member who already left is marked too, so deleting the account later cannot undo the removal.
+    await ctx.db.patch(userId, { removedAt: user.removedAt ?? Date.now(), banned: true });
     await ctx.scheduler.runAfter(0, internal.account.leaveMatching, { userId });
+    const sessions = await ctx.runQuery(components.auth.public.listSessions, { userId });
+    if (sessions.length) await ctx.runMutation(components.auth.public.revokeSessions, { sessionIds: sessions.map((s) => s.sessionId) });
   },
 });
+
+/** For work done on a member's behalf without a session, such as a connector call: the account may have ended since the key was checked. */
+export async function requireMemberId(ctx: QueryCtx, userId: Id<"users">): Promise<void> {
+  if (!isMember(await ctx.db.get(userId))) throw new ConvexError("This account is no longer on Relay");
+}
 
 // ---------- Matching settings ----------
 
 export async function signalProactiveness(ctx: MutationCtx, userId: Id<"users">, signal: Signal): Promise<void> {
   const user = await ctx.db.get(userId);
-  if (!user) return;
+  if (!user || !isMember(user)) return; // nothing is written to the row of an account that is gone
   const next = applySignal(user.proactiveness, signal);
   if (next.level !== user.proactiveness?.level || next.streak !== user.proactiveness?.streak) {
     await ctx.db.patch(userId, { proactiveness: next });

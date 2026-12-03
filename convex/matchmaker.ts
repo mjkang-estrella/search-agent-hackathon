@@ -7,11 +7,11 @@ import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } fr
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { markSeen, notify } from "./delivery";
-import { isMatchable } from "./matching";
-import { requireMember, signalProactiveness } from "./members";
+import { hideIdentifiers, identifyingTerms, isOpen } from "./matching";
+import { isMember, requireMember, requireMemberId, signalProactiveness, viewerDoc } from "./members";
 import { pairKey } from "./secrets";
 import { vDeclineReason, type BlindCard } from "./validators";
-import { allowsProposal, levelOf, type Signal } from "../lib/proactiveness";
+import { allowsProposal, type Signal } from "../lib/proactiveness";
 import { FIT_ORDER } from "../lib/rules";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -23,12 +23,22 @@ type DeclineReason = typeof vDeclineReason.type;
 const PENDING = ["first_pending", "second_pending"] as const;
 
 /** Proposals waiting for this member's own answer. */
-async function openCount(ctx: QueryCtx, userId: Id<"users">): Promise<number> {
+async function awaitingAnswer(ctx: QueryCtx, userId: Id<"users">): Promise<number> {
   const [asFirst, asSecond] = await Promise.all([
     ctx.db.query("proposals").withIndex("by_first_state", (q) => q.eq("firstId", userId).eq("state", "first_pending")).take(50),
     ctx.db.query("proposals").withIndex("by_second_state", (q) => q.eq("secondId", userId).eq("state", "second_pending")).take(50),
   ]);
   return asFirst.length + asSecond.length;
+}
+
+/**
+ * Proposals that take up one of this member's places: those waiting for their answer, and those where they
+ * go second and the first member has not answered yet. Counting the second kind keeps a member's limit
+ * when several first members accept at once.
+ */
+async function placesTaken(ctx: QueryCtx, userId: Id<"users">): Promise<number> {
+  const reserved = await ctx.db.query("proposals").withIndex("by_second_state", (q) => q.eq("secondId", userId).eq("state", "first_pending")).take(50);
+  return (await awaitingAnswer(ctx, userId)) + reserved.length;
 }
 
 type Outcome = "proposed" | "held" | "skipped";
@@ -45,8 +55,11 @@ async function consider(ctx: MutationCtx, optionId: Id<"options">): Promise<Outc
   if (!run || !candidate || !candidate.counterpart || candidate.counterpart.outcome === "decline") return "skipped";
   const [mine, theirs] = await Promise.all([ctx.db.get(run.intentionId), ctx.db.get(candidate.intentionId)]);
   if (!mine || !theirs || mine.revision !== run.revision || mine.userId === theirs.userId) return "skipped";
+  // Both agents checked a specific revision of the other member's card. An edit since then voids the checks.
+  if (candidate.intentionRevision !== undefined && candidate.intentionRevision !== theirs.revision) return "skipped";
   const [owner, other] = await Promise.all([ctx.db.get(mine.userId), ctx.db.get(theirs.userId)]);
-  if (!isMatchable(mine, owner) || !isMatchable(theirs, other)) return "skipped";
+  // A paused member is not skipped: the match is held for them below, until they resume.
+  if (!isOpen(mine, owner) || !isOpen(theirs, other)) return "skipped";
 
   const key = pairKey(mine.userId, theirs.userId);
   if (await ctx.db.query("blocks").withIndex("by_pair", (q) => q.eq("pairKey", key)).first()) return "skipped";
@@ -61,36 +74,43 @@ async function consider(ctx: MutationCtx, optionId: Id<"options">): Promise<Outc
   const [first, second] = ownerFirst ? [owner!, other!] : [other!, owner!];
   const fit = option.fitCategory;
   const waitingOn: Id<"users">[] = [];
-  if (!allowsProposal(first.proactiveness, fit, await openCount(ctx, first._id))) waitingOn.push(first._id);
-  if (!levelOf(second.proactiveness).fits.includes(fit)) waitingOn.push(second._id);
+  if (!allowsProposal(first.proactiveness, fit, await placesTaken(ctx, first._id))) waitingOn.push(first._id);
+  if (!allowsProposal(second.proactiveness, fit, await placesTaken(ctx, second._id))) waitingOn.push(second._id);
   const held = await ctx.db.query("heldMatches").withIndex("by_pair", (q) => q.eq("pairKey", key)).first();
   if (waitingOn.length) {
-    if (held) await ctx.db.patch(held._id, { waitingOn, optionId, runId: run._id, candidateId: candidate._id });
-    else await ctx.db.insert("heldMatches", { pairKey: key, runId: run._id, candidateId: candidate._id, optionId, waitingOn, createdAt: Date.now() });
+    if (held) await ctx.db.patch(held._id, { waitingOn, optionId, runId: run._id, candidateId: candidate._id, a: owner!._id, b: other!._id });
+    else await ctx.db.insert("heldMatches", { pairKey: key, runId: run._id, candidateId: candidate._id, optionId, waitingOn, a: owner!._id, b: other!._id, createdAt: Date.now() });
     return "held";
   }
   if (held) await ctx.db.delete(held._id);
 
+  // Each card describes one member to the other, so that member's identifiers are removed from it.
+  // Text an agent wrote about the pair can echo either side, so both sets of terms apply to it.
+  const ownerTerms = identifyingTerms(mine, owner);
+  const otherTerms = identifyingTerms(theirs, other);
+  const hideOwner = (t: string) => hideIdentifiers(t, ownerTerms);
+  const hideOther = (t: string) => hideIdentifiers(t, otherTerms);
+  const hideBoth = (t: string) => hideIdentifiers(t, ownerTerms, otherTerms);
   const privateNote = await ctx.db.query("counterpartPrivate").withIndex("by_candidate", (q) => q.eq("candidateId", candidate._id)).first();
   const forOwner: BlindCard = {
-    headline: option.title,
-    why: option.why,
-    theirTitle: theirs.card.title,
-    theirAim: theirs.card.aim,
-    theirNeed: theirs.card.blocker,
-    theirOffers: theirs.card.contributions,
-    theirTiming: theirs.card.timing,
+    headline: hideBoth(option.title),
+    why: hideBoth(option.why),
+    theirTitle: hideOther(theirs.card.title),
+    theirAim: hideOther(theirs.card.aim),
+    theirNeed: theirs.card.blocker === null ? null : hideOther(theirs.card.blocker),
+    theirOffers: theirs.card.contributions.map(hideOther),
+    theirTiming: theirs.card.timing === null ? null : hideOther(theirs.card.timing),
     yourTitle: mine.card.title,
-    note: candidate.counterpart.sharedNote,
+    note: hideBoth(candidate.counterpart.sharedNote),
   };
   const forOther: BlindCard = {
-    headline: mine.kind === "offer" ? `A member offers: ${mine.card.title}` : `A member is working on: ${mine.card.title}`,
-    why: privateNote?.reasonForMember ?? `Their intention fits yours, "${theirs.card.title}".`,
-    theirTitle: mine.card.title,
-    theirAim: mine.card.aim,
-    theirNeed: mine.card.blocker,
-    theirOffers: mine.card.contributions,
-    theirTiming: mine.card.timing,
+    headline: hideOwner(mine.kind === "offer" ? `A member offers: ${mine.card.title}` : `A member is working on: ${mine.card.title}`),
+    why: hideBoth(privateNote?.reasonForMember ?? `Their intention fits yours, "${theirs.card.title}".`),
+    theirTitle: hideOwner(mine.card.title),
+    theirAim: hideOwner(mine.card.aim),
+    theirNeed: mine.card.blocker === null ? null : hideOwner(mine.card.blocker),
+    theirOffers: mine.card.contributions.map(hideOwner),
+    theirTiming: mine.card.timing === null ? null : hideOwner(mine.card.timing),
     yourTitle: theirs.card.title,
     note: null,
   };
@@ -140,7 +160,11 @@ export const proposeFromRun = internalMutation({
 export const releaseHeld = internalMutation({
   args: { userId: v.id("users") },
   handler: async (ctx, { userId }) => {
-    const held = (await ctx.db.query("heldMatches").withIndex("by_created_at").take(500)).filter((h) => h.waitingOn.includes(userId));
+    const [asA, asB] = await Promise.all([
+      ctx.db.query("heldMatches").withIndex("by_a", (q) => q.eq("a", userId)).take(100),
+      ctx.db.query("heldMatches").withIndex("by_b", (q) => q.eq("b", userId)).take(100),
+    ]);
+    const held = [...asA, ...asB].filter((h) => h.waitingOn.includes(userId)).sort((x, y) => x.createdAt - y.createdAt);
     for (const h of held) {
       if ((await consider(ctx, h.optionId)) === "skipped") await ctx.db.delete(h._id);
     }
@@ -178,7 +202,15 @@ export async function answerProposal(
   }
   const now = Date.now();
   await markSeen(ctx, userId, { proposalId });
-  await ctx.scheduler.runAfter(0, internal.matchmaker.releaseHeld, { userId });
+  // An answer can free a place for either member, so held matches are reconsidered for both.
+  for (const id of [p.firstId, p.secondId]) await ctx.scheduler.runAfter(0, internal.matchmaker.releaseHeld, { userId: id });
+
+  // The hourly sweep may not have reached this proposal yet. The deadline holds either way.
+  if (p.expiresAt < now) {
+    await ctx.db.patch(p._id, { state: "expired", updatedAt: now });
+    await signalProactiveness(ctx, userId, "declined"); // a missed deadline counts the same as in the hourly sweep
+    return { state: "expired", conversationId: null };
+  }
 
   if (answer === "decline") {
     await ctx.db.patch(p._id, { state: "declined", declinedBy: userId, declineReason: reason ?? "other", updatedAt: now });
@@ -186,14 +218,17 @@ export async function answerProposal(
     return { state: "declined", conversationId: null };
   }
 
-  await signalProactiveness(ctx, userId, "accepted");
   const [firstIntention, secondIntention] = await Promise.all([ctx.db.get(p.firstIntentionId), ctx.db.get(p.secondIntentionId)]);
   const [first, second] = await Promise.all([ctx.db.get(p.firstId), ctx.db.get(p.secondId)]);
-  const stillOpen = !!firstIntention && !!secondIntention && isMatchable(firstIntention, first) && isMatchable(secondIntention, second);
+  // A member may accept a proposal they already had while paused. Pausing stops new proposals only.
+  let stillOpen = !!firstIntention && !!secondIntention && isOpen(firstIntention, first) && isOpen(secondIntention, second);
+  // The second member is asked only if their setting still allows this proposal now.
+  if (stillOpen && role === "first") stillOpen = allowsProposal(second!.proactiveness, p.fit, await awaitingAnswer(ctx, p.secondId));
   if (!stillOpen) {
     await ctx.db.patch(p._id, { state: "withdrawn", updatedAt: now });
     return { state: "withdrawn", conversationId: null };
   }
+  await signalProactiveness(ctx, userId, "accepted");
   if (role === "first") {
     await ctx.db.patch(p._id, { state: "second_pending", secondAskedAt: now, updatedAt: now, expiresAt: now + ANSWER_WINDOW_MS });
     await notify(ctx, p.secondId, { kind: "proposal", proposalId: p._id, summary: `New introduction proposal for "${p.forSecond.yourTitle}": ${p.forSecond.headline}` });
@@ -220,6 +255,7 @@ export const respond = mutation({
 export const respondForAgent = internalMutation({
   args: { userId: v.id("users"), proposalId: v.string(), answer: v.union(v.literal("accept"), v.literal("decline")), reason: v.union(vDeclineReason, v.null()) },
   handler: async (ctx, { userId, proposalId, answer, reason }) => {
+    await requireMemberId(ctx, userId);
     const id = ctx.db.normalizeId("proposals", proposalId);
     if (!id) throw new ConvexError("Proposal not found");
     return answerProposal(ctx, userId, id, answer, reason);
@@ -240,6 +276,7 @@ async function withdraw(ctx: MutationCtx, p: Doc<"proposals">): Promise<void> {
   await ctx.db.patch(p._id, { state: "withdrawn", updatedAt: Date.now() });
   await markSeen(ctx, p.firstId, { proposalId: p._id });
   await markSeen(ctx, p.secondId, { proposalId: p._id });
+  for (const id of [p.firstId, p.secondId]) await ctx.scheduler.runAfter(0, internal.matchmaker.releaseHeld, { userId: id });
 }
 
 /** An intention that was edited, hidden, or made private no longer supports its open proposals. */
@@ -269,8 +306,11 @@ export const expire = internalMutation({
         await markSeen(ctx, silent, { proposalId: p._id });
         // No answer counts like a quiet no: the member is seeing more than they act on.
         await signalProactiveness(ctx, silent, "declined");
-        await ctx.scheduler.runAfter(0, internal.matchmaker.releaseHeld, { userId: silent });
+        // The second member's place was reserved while the first decided, so both may have room now.
+        for (const id of [p.firstId, p.secondId]) await ctx.scheduler.runAfter(0, internal.matchmaker.releaseHeld, { userId: id });
       }
+      // More than one batch is due: carry on without waiting for the next hour.
+      if (due.length === 100) await ctx.scheduler.runAfter(0, internal.matchmaker.expire, {});
     }
     const stale = await ctx.db.query("heldMatches").withIndex("by_created_at", (q) => q.lt("createdAt", now - HELD_FOR_MS)).take(200);
     for (const h of stale) await ctx.db.delete(h._id);
@@ -299,21 +339,65 @@ export async function proposalView(ctx: QueryCtx, p: Doc<"proposals">, userId: I
   };
 }
 
-/** Every proposal this member may see, newest first. The second member sees only proposals that reached them. */
+const CLOSED = ["declined", "expired", "withdrawn"] as const;
+
+/**
+ * The proposals this member may see, newest first. Each state is read on its own, so an old proposal that
+ * still needs an answer is never pushed out by newer ones. The second member sees only proposals that reached them.
+ */
 export async function visibleProposals(ctx: QueryCtx, userId: Id<"users">) {
-  const [asFirst, asSecond] = await Promise.all([
-    ctx.db.query("proposals").withIndex("by_first_state", (q) => q.eq("firstId", userId)).collect(),
-    ctx.db.query("proposals").withIndex("by_second_state", (q) => q.eq("secondId", userId)).collect(),
+  const read = (state: Doc<"proposals">["state"], limit: number) => Promise.all([
+    ctx.db.query("proposals").withIndex("by_first_state", (q) => q.eq("firstId", userId).eq("state", state)).order("desc").take(limit),
+    ctx.db.query("proposals").withIndex("by_second_state", (q) => q.eq("secondId", userId).eq("state", state)).order("desc").take(limit),
   ]);
-  const rows = [...asFirst, ...asSecond.filter((p) => p.secondAskedAt !== null)];
-  return Promise.all(rows.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100).map((p) => proposalView(ctx, p, userId)));
+  const groups = await Promise.all([...PENDING.map((s) => read(s, 200)), read("connected", 50), ...CLOSED.map((s) => read(s, 20))]);
+  const rows = groups.flatMap(([asFirst, asSecond]) => [...asFirst, ...asSecond.filter((p) => p.secondAskedAt !== null)]);
+  return Promise.all(rows.sort((a, b) => b.updatedAt - a.updatedAt).map((p) => proposalView(ctx, p, userId)));
+}
+
+/**
+ * A member option as the viewer may read it: the text of their blind card in place of what the search wrote
+ * about the other member. The search's own title, summary, questions, and notes can carry that member's details.
+ */
+export function blindOption<T extends Pick<Doc<"options">, "title" | "why" | "summary" | "questions" | "nextStep" | "constraintResults" | "excludedReason">>(option: T, card: Doc<"proposals">["forFirst"]): T {
+  return {
+    ...option,
+    title: card.headline,
+    why: card.why,
+    summary: card.note ?? "",
+    questions: [],
+    nextStep: "Answer the proposal in your inbox",
+    constraintResults: option.constraintResults.map((r) => ({ ...r, evidence: "" })),
+    excludedReason: null,
+  };
+}
+
+/**
+ * The live proposal that lets `viewerId` see another member's candidate card for one of their own intentions,
+ * or null. Without one, a run shows that a member was found and nothing about them.
+ */
+export async function proposalForCandidate(
+  ctx: QueryCtx,
+  viewerId: Id<"users">,
+  viewerIntentionId: Id<"intentions">,
+  candidate: Pick<Doc<"candidates">, "userId" | "intentionId">,
+): Promise<Doc<"proposals"> | null> {
+  const key = pairKey(viewerId, candidate.userId);
+  const rows = await ctx.db.query("proposals").withIndex("by_pair", (q) => q.eq("pairKey", key)).collect();
+  return rows.find((p) => {
+    const intentions = [p.firstIntentionId, p.secondIntentionId];
+    if (!intentions.includes(viewerIntentionId) || !intentions.includes(candidate.intentionId)) return false;
+    if (p.state !== "first_pending" && p.state !== "second_pending" && p.state !== "connected") return false;
+    return p.firstId === viewerId || p.secondAskedAt !== null;
+  }) ?? null;
 }
 
 export const inbox = query({
   args: {},
   handler: async (ctx) => {
-    const member = await requireMember(ctx);
-    const all = await visibleProposals(ctx, member._id);
+    // The header reads this on every page, so someone who is not a member gets an empty inbox, not an error.
+    const viewer = await viewerDoc(ctx);
+    const all = viewer && isMember(viewer) ? await visibleProposals(ctx, viewer._id) : [];
     return {
       waiting: all.filter((p) => p.yourTurn),
       sent: all.filter((p) => !p.yourTurn && (p.state === "first_pending" || p.state === "second_pending")),

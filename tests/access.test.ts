@@ -9,8 +9,9 @@ test("signed-out callers see nothing and can change nothing", async () => {
   assert.equal(await t.query(api.members.viewer, {}), null);
   assert.equal(await t.query(api.board.get, {}), null);
   assert.equal(await t.query(api.board.overview, {}), null);
-  await assert.rejects(t.query(api.matchmaker.inbox, {}), /Sign in/);
-  await assert.rejects(t.query(api.chat.listConversations, {}), /Sign in/);
+  assert.deepEqual(await t.query(api.matchmaker.inbox, {}), { waiting: [], sent: [], connected: [], closed: [] });
+  assert.deepEqual(await t.query(api.chat.listConversations, {}), []);
+  await assert.rejects(t.mutation(api.matchmaker.respond, { proposalId: "x" as never, answer: "accept" }));
   await assert.rejects(t.mutation(api.agentAccess.issueKey, {}), /Sign in/);
   await assert.rejects(t.action(api.intentions.addMemory, { text: "I want to learn to sail this summer." }), /Sign in/);
 });
@@ -87,4 +88,41 @@ test("a sensitive intention cannot be opened to member matching", async () => {
   const id = await intention(t, ada, "Find a therapist", { audience: "private" });
   await t.run((ctx) => ctx.db.patch(id, { sensitive: "health" }));
   await assert.rejects(t.withIdentity({ subject: ada }).mutation(api.intentions.setAudience, { intentionId: id, audience: "network" }), /sensitive/);
+});
+
+test("an admin whose email leaves the list loses admin access at once", async () => {
+  const t = backend();
+  const admin = await member(t, "Admin", { role: "admin" });
+  const asAdmin = t.withIdentity({ subject: admin });
+  assert.equal((await asAdmin.query(api.members.viewer, {}))!.admin, true);
+  process.env.RELAY_ADMIN_EMAILS = "someone-else@example.com";
+  assert.equal((await asAdmin.query(api.members.viewer, {}))!.admin, false);
+  await assert.rejects(asAdmin.query(api.members.listInvites, {}), /Only an admin/);
+  await assert.rejects(asAdmin.query(api.chat.listReports, {}), /Only an admin/);
+  assert.equal((await asAdmin.query(api.members.viewer, {}))!.member, true, "they stay a member");
+});
+
+test("the connector refuses a body that is not a JSON-RPC request before it looks at the key", async () => {
+  const t = backend();
+  for (const body of ["null", "123", "{}", "[]", JSON.stringify(new Array(11).fill({ jsonrpc: "2.0", id: 1, method: "ping" }))]) {
+    const res = await t.fetch("/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+    assert.equal(res.status, 400, body.slice(0, 20));
+  }
+  const res = await t.fetch("/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.equal(res.status, 401);
+});
+
+test("an edit that puts a sensitive detail in any shown field takes the intention out of matching", async () => {
+  const t = backend();
+  const ada = await member(t, "Ada");
+  const id = await intention(t, ada, "Find a running partner");
+  await t.run((ctx) => ctx.db.insert("facets", { intentionId: id, userId: ada, field: "aim", searchKey: "on:aim", text: "x", embedding: new Array(1536).fill(0), revision: 1 }));
+  const it = (await t.run((ctx) => ctx.db.get(id)))!;
+  await t.withIdentity({ subject: ada }).mutation(api.intentions.updateIntention, {
+    intentionId: id, expectedRevision: 1, card: { ...it.card, timing: "Mornings, after my chemo sessions on Tuesdays" },
+  });
+  const after = (await t.run((ctx) => ctx.db.get(id)))!;
+  assert.equal(after.audience, "private");
+  assert.equal(after.sensitive, "health");
+  assert.equal((await t.run((ctx) => ctx.db.query("facets").collect())).length, 0, "the old card leaves the index in the same step");
 });

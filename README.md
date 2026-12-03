@@ -30,7 +30,7 @@ Relay reaches a member through their agent. When a proposal, a connection, or a 
 | Memory titles, intentions, search results, proposals, chat | Convex |
 | Agent keys and invite links | Convex, as SHA-256 hashes |
 
-Model prompts and outputs are not stored. A member can delete a memory or their whole account in Settings. Deleting the account removes their container in Supermemory.
+Model prompts and outputs are not stored, and neither are quotes from a memory. A member can delete a memory or their whole account in Settings. Deleting the account removes their container in Supermemory and what other members' searches hold about them.
 
 ## Proposals and proactiveness
 
@@ -103,6 +103,8 @@ The Next.js app reads `NEXT_PUBLIC_CONVEX_URL` from `.env.local`.
 ## Limits of this version
 
 - Relay sends no email. A member without a wake webhook hears news only when they talk to their agent or open the site.
-- Admins create invites, remove members, and read reports. They cannot see or change matches.
+- Admins create invites, remove members, and read reports. They cannot see or change matches. Admin access follows `RELAY_ADMIN_EMAILS`: adding an email takes effect at that person's next sign-in, and removing one takes effect at once.
+- Before each wake, Relay looks up the webhook's address through Cloudflare's DNS over HTTPS, so the webhook's hostname is sent to Cloudflare.
 - A person who signs in with Google and with GitHub under the same verified email is one member.
+- Relay keeps no email for a deleted account. A removed member who deletes their account and then signs in through the other provider gets a new account. They still need an invite to join.
 - There is no billing. `DAILY_MEMORY_LIMIT` is the only spending control.

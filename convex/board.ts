@@ -6,6 +6,7 @@ import { v } from "convex/values";
 import { query } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
+import { blindOption, proposalForCandidate } from "./matchmaker";
 import { isMember, viewerDoc } from "./members";
 
 function hostOf(url: string): string {
@@ -16,33 +17,46 @@ function hostOf(url: string): string {
   }
 }
 
+/**
+ * The ways forward for one run. A public page is always listed. Another member is listed only once a proposal
+ * about them has reached the viewer, and then with the words of that proposal, so the board never says more
+ * about a member than the matchmaker has already shared.
+ */
 async function waysFor(ctx: QueryCtx, run: Doc<"runs">) {
   const [options, candidates] = await Promise.all([
     ctx.db.query("options").withIndex("by_run", (q) => q.eq("runId", run._id)).collect(),
     ctx.db.query("candidates").withIndex("by_run", (q) => q.eq("runId", run._id)).collect(),
   ]);
-  const ways = await Promise.all(options.filter((x) => !x.excluded).sort((a, b) => a.rank - b.rank).map(async (o) => {
+  const listed = await Promise.all(options.filter((x) => !x.excluded).sort((a, b) => a.rank - b.rank).map(async (o) => {
     const cand = o.candidateId ? candidates.find((c) => c._id === o.candidateId) : undefined;
+    const proposal = cand ? await proposalForCandidate(ctx, run.userId, run.intentionId, cand) : null;
+    if (o.candidateId && !proposal) return null;
+    const card = proposal ? (proposal.firstId === run.userId ? proposal.forFirst : proposal.forSecond) : null;
+    // A member option is shown in the words of the blind card. What the search wrote about that member stays out.
+    const shown = card ? blindOption(o, card) : o;
     const opp = o.opportunityId ? await ctx.db.get(o.opportunityId) : null;
     const source = opp ? await ctx.db.get(opp.sourceId) : null;
     const quote = opp?.conditions.find((c) => c.status === "confirmed" && c.quote)?.quote ?? null;
     return {
       _id: o._id,
       kind: o.kind,
-      title: o.title,
-      why: o.why,
+      title: shown.title,
+      why: shown.why,
       fit: o.fitCategory,
-      nextStep: o.nextStep,
-      summary: o.summary,
-      questions: o.questions.slice(0, 2),
+      nextStep: shown.nextStep,
+      summary: shown.summary,
+      questions: shown.questions.slice(0, 2),
       constraints: o.constraintResults.map((r) => ({ label: r.constraint.split(":")[0].trim(), result: r.result })),
-      // An unnamed member. Relay proposes the introduction itself when both agents' checks pass.
-      member: cand ? { id: cand._id, about: cand.networkCard.contributions.slice(0, 2).join(". ") || cand.networkCard.aim, wants: cand.networkCard.aim, agent: cand.counterpart?.outcome ?? null, note: cand.counterpart?.sharedNote ?? null } : null,
+      // An unnamed member, as their proposal describes them.
+      member: cand && proposal && card
+        ? { id: cand._id, proposalId: proposal._id, about: card.theirOffers.slice(0, 2).join(". ") || card.theirAim, wants: card.theirAim, agent: cand.counterpart?.outcome ?? null, note: card.note }
+        : null,
       source: opp
         ? { title: opp.title, url: opp.url, host: hostOf(opp.url), read: opp.fetched, quote, provider: source?.fetch.provider ?? source?.hits[0]?.provider ?? null, route: opp.participationRoute }
         : null,
     };
   }));
+  const ways = listed.filter((w) => w !== null);
   // Show each person once and each website once. The list is already in rank order, so the first one wins.
   const seen = new Set<string>();
   const unique = ways.filter((w) => {
@@ -52,6 +66,15 @@ async function waysFor(ctx: QueryCtx, run: Doc<"runs">) {
     return true;
   });
   return { ways: unique, excluded: candidates.filter((c) => c.status === "rejected").length + options.filter((o) => o.excluded).length };
+}
+
+/** Where an intention's search stands, in one word for the board. */
+function stateOf(it: Doc<"intentions">, run: Doc<"runs"> | null) {
+  if (it.status !== "approved") return "off" as const;
+  if (it.auto.state === "failed") return "failed" as const;
+  if (!run || it.auto.state === "planning") return "planning" as const;
+  if (run.status === "running") return "searching" as const;
+  return run.status === "failed" ? ("failed" as const) : ("ready" as const);
 }
 
 async function loadBoard(ctx: QueryCtx, userId: Id<"users">, memoryId?: string) {
@@ -81,7 +104,7 @@ async function loadBoard(ctx: QueryCtx, userId: Id<"users">, memoryId?: string) 
       status: it.status,
       audience: it.audience,
       sensitive: it.sensitive,
-      state: it.status !== "approved" ? "off" as const : it.auto.state === "failed" ? "failed" as const : !run || it.auto.state === "planning" ? "planning" as const : run.status === "running" ? "searching" as const : run.status === "failed" ? "failed" as const : "ready" as const,
+      state: stateOf(it, run),
       error: it.auto.error ?? run?.error ?? null,
       run: run && {
         _id: run._id,
@@ -134,20 +157,45 @@ export const overview = query({
   handler: async (ctx) => {
     const viewer = await viewerDoc(ctx);
     if (!viewer || !isMember(viewer)) return null;
-    const board = await loadBoard(ctx, viewer._id);
+    const memories = await ctx.db.query("memories").withIndex("by_user_created_at", (q) => q.eq("userId", viewer._id)).order("desc").take(200);
+    const intentions = await ctx.db.query("intentions").withIndex("by_user", (q) => q.eq("userId", viewer._id)).order("desc").take(600);
+    const known = new Set<Id<"memories">>(memories.map((m) => m._id));
+    const rows = await Promise.all(intentions.filter((it) => it.memoryId === null || known.has(it.memoryId)).map(async (it) => {
+      const run = await ctx.db
+        .query("runs")
+        .withIndex("by_intention_revision", (q) => q.eq("intentionId", it._id).eq("revision", it.revision))
+        .order("desc")
+        .first();
+      // A count needs the options and posts of the run, not the pages behind them.
+      const done = run && run.status !== "running";
+      const options = done ? await ctx.db.query("options").withIndex("by_run", (q) => q.eq("runId", run._id)).collect() : [];
+      const posts = run ? await ctx.db.query("people").withIndex("by_run", (q) => q.eq("runId", run._id)).take(200) : [];
+      // Public options only, one per website, as the open memory lists them. A member match shows in the inbox once it is proposed.
+      const sites = new Set<string>();
+      for (const o of options) {
+        if (o.excluded || o.candidateId) continue;
+        const opp = o.opportunityId ? await ctx.db.get(o.opportunityId) : null;
+        sites.add(opp ? hostOf(opp.url) : "undefined");
+      }
+      return {
+        _id: it._id,
+        memoryId: it.memoryId,
+        title: it.card.title,
+        kind: it.kind,
+        inferred: it.inferred,
+        audience: it.audience,
+        status: it.status,
+        state: stateOf(it, run),
+        found: sites.size + posts.length,
+      };
+    }));
+    const ideas = intentions.filter((it) => it.memoryId === null);
     return {
-      memories: board.memories.map((m) => ({ _id: m._id, title: m.title, source: m.source, createdAt: m.createdAt })),
-      intentions: board.memories.flatMap((m) => m.intentions.map((i) => ({
-        _id: i._id,
-        memoryId: m._id,
-        title: i.title,
-        kind: i.kind,
-        inferred: i.inferred,
-        audience: i.audience,
-        status: i.status,
-        state: i.state,
-        found: i.ways.length + i.people.length,
-      }))),
+      memories: [
+        ...memories.map((m) => ({ _id: m._id as Id<"memories"> | null, title: m.title, source: m.source, createdAt: m.createdAt })),
+        ...(ideas.length ? [{ _id: null, title: "Ideas from Relay", source: "Relay" as string | null, createdAt: Math.max(...ideas.map((i) => i.createdAt)) }] : []),
+      ],
+      intentions: rows,
     };
   },
 });

@@ -36,6 +36,7 @@ export default defineSchema({
     joinedAt: v.optional(v.number()),
     inviteId: v.optional(v.id("invites")),
     removedAt: v.optional(v.number()),
+    banned: v.optional(v.boolean()), // an admin removed this account, so it stays out even after its data is deleted
     // How readily Relay proposes introductions to this member. See lib/proactiveness.ts.
     proactiveness: v.optional(v.object({ level: v.number(), streak: v.number() })),
     ideasAt: v.optional(v.number()), // last time Relay looked for new ideas in this member's memory
@@ -104,7 +105,8 @@ export default defineSchema({
     kind: v.union(v.literal("need"), v.literal("offer")),
     inferred: v.boolean(), // proposed from a passing remark or the profile rather than a stated goal
     basis: v.union(v.string(), v.null()), // for an idea Relay proposed: the profile facts behind it
-    auto: v.object({ state: v.union(v.literal("planning"), v.literal("started"), v.literal("failed")), error: v.union(v.string(), v.null()) }),
+    // `attempt` names the planning attempt in progress, so a report from an older attempt can be told apart.
+    auto: v.object({ state: v.union(v.literal("planning"), v.literal("started"), v.literal("failed")), error: v.union(v.string(), v.null()), attempt: v.optional(v.number()) }),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
@@ -266,6 +268,7 @@ export default defineSchema({
     runId: v.id("runs"),
     intentionId: v.id("intentions"),
     userId: v.id("users"), // the other member
+    intentionRevision: v.optional(v.number()), // the other member's revision the checks read
     retrievedBy: v.array(v.string()),
     similarity: v.number(), // diagnostic only
     networkCard: vNetworkCard, // projection captured at retrieval time
@@ -279,7 +282,9 @@ export default defineSchema({
     ),
     status: v.union(v.literal("retrieved"), v.literal("shortlisted"), v.literal("checked"), v.literal("rejected")),
     rejectionReason: v.union(v.string(), v.null()),
-  }).index("by_run", ["runId"]),
+  })
+    .index("by_run", ["runId"])
+    .index("by_user", ["userId"]),
 
   // What the counterpart's agent concluded for its own member. Shown only to that member, in their proposal.
   counterpartPrivate: defineTable({
@@ -343,9 +348,14 @@ export default defineSchema({
     candidateId: v.id("candidates"),
     optionId: v.id("options"),
     waitingOn: v.array(v.id("users")),
+    // The two members, so one member's held matches can be read without scanning everyone's.
+    a: v.optional(v.id("users")),
+    b: v.optional(v.id("users")),
     createdAt: v.number(),
   })
     .index("by_pair", ["pairKey"])
+    .index("by_a", ["a"])
+    .index("by_b", ["b"])
     .index("by_created_at", ["createdAt"]),
 
   conversations: defineTable({
@@ -382,7 +392,8 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index("by_pair", ["pairKey"])
-    .index("by_blocker", ["blockerId"]),
+    .index("by_blocker", ["blockerId"])
+    .index("by_blocked", ["blockedId"]),
 
   reports: defineTable({
     reporterId: v.id("users"),
@@ -392,7 +403,10 @@ export default defineSchema({
     createdAt: v.number(),
     resolvedAt: v.union(v.number(), v.null()),
     resolvedBy: v.union(v.id("users"), v.null()),
-  }).index("by_resolved_at", ["resolvedAt"]),
+  })
+    .index("by_resolved_at", ["resolvedAt"])
+    .index("by_reporter", ["reporterId"])
+    .index("by_reported", ["reportedId"]),
 
   // Things a member's agent has not yet picked up. A webhook wakes the agent; the agent then calls get_updates.
   updates: defineTable({
@@ -403,7 +417,10 @@ export default defineSchema({
     summary: v.string(), // safe to send to the member's own agent: no other member's name before both accept
     createdAt: v.number(),
     seenAt: v.union(v.number(), v.null()),
-  }).index("by_user_seen_at", ["userId", "seenAt"]),
+  })
+    .index("by_user_seen_at", ["userId", "seenAt"])
+    .index("by_proposal", ["proposalId"])
+    .index("by_conversation", ["conversationId"]),
 
   // One row per webhook wake that is waiting or retrying, so a burst of updates sends one wake.
   wakes: defineTable({

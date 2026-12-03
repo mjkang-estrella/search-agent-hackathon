@@ -4,7 +4,7 @@ import { internalMutation, internalQuery } from "./_generated/server";
 import { conversationList } from "./chat";
 import { markSeen, unseenCount } from "./delivery";
 import { visibleProposals } from "./matchmaker";
-import { CHANGE_SIGNAL, signalProactiveness } from "./members";
+import { CHANGE_SIGNAL, requireMemberId, signalProactiveness } from "./members";
 import { levelOf } from "../lib/proactiveness";
 
 function appUrl(path: string): string {
@@ -20,6 +20,7 @@ export const waitingCount = internalQuery({
 export const takeUpdates = internalMutation({
   args: { userId: v.id("users") },
   handler: async (ctx, { userId }) => {
+    await requireMemberId(ctx, userId);
     const fresh = await ctx.db.query("updates").withIndex("by_user_seen_at", (q) => q.eq("userId", userId).eq("seenAt", null)).take(100);
     const proposals = await visibleProposals(ctx, userId);
     const freshConnections = new Set(fresh.filter((u) => u.kind === "connected").map((u) => u.proposalId));
@@ -53,6 +54,7 @@ export const takeUpdates = internalMutation({
 export const adjustProactiveness = internalMutation({
   args: { userId: v.id("users"), change: v.union(v.literal("more"), v.literal("fewer"), v.literal("pause"), v.literal("resume")) },
   handler: async (ctx, { userId, change }) => {
+    await requireMemberId(ctx, userId);
     await signalProactiveness(ctx, userId, CHANGE_SIGNAL[change]);
     const level = levelOf((await ctx.db.get(userId))?.proactiveness);
     return { name: level.name, description: level.description };

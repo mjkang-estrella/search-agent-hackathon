@@ -152,7 +152,8 @@ export function normalizeSearch(raw: RawSearch, queries: string[], durationMs: n
       warnings: (r.output_payload?.warnings ?? []).map((w) => w.code ?? w.message ?? "warning"),
     });
     for (const [i, res] of results.entries()) {
-      if (!res.url) continue;
+      // Only web links are kept. A result with any other scheme could run script when opened.
+      if (!res.url || !/^https?:\/\//i.test(res.url)) continue;
       hits.push({
         url: res.url,
         title: res.title ?? null,

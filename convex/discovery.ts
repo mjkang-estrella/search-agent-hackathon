@@ -8,10 +8,11 @@ import type { ActionCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import { modelName, modelTask } from "./agents";
 import { telemFetch, telemSearch, type FetchResult, type SearchResult } from "./telem";
-import { counterpartCheck, memberLabel, requesterChecks, retrievalQueries, vectorRetrieve, type RetrievedMember } from "./matching";
+import { blindNetworkCard, counterpartCheck, hideIdentifiers, identifyingTerms, isOpen, memberLabel, requesterChecks, retrievalQueries, vectorRetrieve, type RetrievedMember } from "./matching";
 import { cleanPostText, personExplanation } from "../lib/people";
 import { verifyConditions } from "./evidence";
-import { requireMember, viewerDoc } from "./members";
+import { isMember, requireMember, viewerDoc } from "./members";
+import { blindOption, proposalForCandidate } from "./matchmaker";
 import {
   EMBEDDING_MODEL,
   vCondition,
@@ -27,7 +28,7 @@ import {
   vRunStage,
   vSearchRound,
 } from "./validators";
-import { PROMPT_VERSION, toNetworkCard, zFollowUpDecision, zPeoplePick, zRanking, zSourceFacts, type RunStage } from "../lib/contracts";
+import { PROMPT_VERSION, zFollowUpDecision, zPeoplePick, zRanking, zSourceFacts, type NetworkCard, type RunStage } from "../lib/contracts";
 import { FIT_ORDER, fitFromConstraints, guardQuery, mergeHits, mostlyLatin, normalizeUrl, scoreSource } from "../lib/rules";
 
 const LIMITS = { initialQueries: 6, followupQueries: 4, fetchPerRound: 4, shortlist: 6, counterpartChecks: 3, candidates: 8 };
@@ -87,11 +88,12 @@ export const expireRun = internalMutation({
 });
 
 export const getDiscovery = query({
-  args: { runId: v.id("runs") },
-  handler: async (ctx, { runId }) => {
+  args: { runId: v.string() }, // from the page address, so it may not be an id at all
+  handler: async (ctx, args) => {
     const viewer = await viewerDoc(ctx);
-    const run = await ctx.db.get(runId);
-    if (!viewer || !run || run.userId !== viewer._id) return null;
+    const runId = ctx.db.normalizeId("runs", args.runId);
+    const run = runId ? await ctx.db.get(runId) : null;
+    if (!viewer || !isMember(viewer) || !runId || !run || run.userId !== viewer._id) return null;
     const intention = await ctx.db.get(run.intentionId);
     const brief = await ctx.db.get(run.briefId);
     const [events, hypotheses, sources, opportunities, candidates, options] = await Promise.all([
@@ -102,6 +104,12 @@ export const getDiscovery = query({
       ctx.db.query("candidates").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
       ctx.db.query("options").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
     ]);
+    // The viewer's blind card for each member a proposal has reached them about.
+    const cardFor = new Map<Id<"candidates">, Doc<"proposals">["forFirst"]>();
+    for (const c of candidates) {
+      const p = await proposalForCandidate(ctx, viewer._id, run.intentionId, c);
+      if (p) cardFor.set(c._id, p.firstId === viewer._id ? p.forFirst : p.forSecond);
+    }
     // The board lists public posts next to the ways, so the run page counts them the same way.
     const publicPosts = (await ctx.db.query("people").withIndex("by_run", (q) => q.eq("runId", runId)).take(200)).length;
     return {
@@ -136,19 +144,24 @@ export const getDiscovery = query({
       hypotheses,
       sources: sources.map(({ content, ...s }) => ({ ...s, hasContent: !!content })),
       opportunities,
-      // The other member stays unnamed. Their identity is shared only after both accept a proposal.
-      candidates: candidates.map((c) => ({
-        _id: c._id,
-        label: memberLabel(c.networkCard),
-        retrievedBy: c.retrievedBy,
-        similarity: c.similarity,
-        networkCard: c.networkCard,
-        requesterCheck: c.requesterCheck,
-        counterpart: c.counterpart,
-        status: c.status,
-        rejectionReason: c.rejectionReason,
-      })),
-      options: options.sort((a, b) => a.rank - b.rank),
+      // Another member is described here only once a proposal about them has reached the viewer, and then
+      // in the words of the viewer's blind card. Until then the run shows that a member was checked, and nothing more.
+      candidates: candidates.map((c) => {
+        const card = cardFor.get(c._id);
+        return {
+          _id: c._id,
+          label: card ? memberLabel({ title: card.theirTitle }) : "A member",
+          status: c.status,
+          outcome: card ? (c.counterpart?.outcome ?? null) : null,
+        };
+      }),
+      // A member option is listed only under the same rule.
+      options: options.flatMap((o) => {
+        // Ranking can write an option about a member without linking it to one. Only a public option skips the gate.
+        if (!o.candidateId) return o.kind === "public" ? [o] : [];
+        const card = cardFor.get(o.candidateId);
+        return card ? [blindOption(o, card)] : [];
+      }).sort((a, b) => a.rank - b.rank),
     };
   },
 });
@@ -227,7 +240,7 @@ export const finishMore = internalMutation({
   returns: v.null(),
   handler: async (ctx, { runId, attempt, added, error, budget }) => {
     const run = await ctx.db.get(runId);
-    if (!run?.more || run.more.attempt !== attempt) return null;
+    if (!run?.more || run.more.attempt !== attempt || run.more.status !== "running") return null;
     await ctx.db.patch(runId, { more: { ...run.more, status: error ? "failed" : "succeeded", added, error }, budget });
     return null;
   },
@@ -237,11 +250,11 @@ export const runMore = internalAction({
   args: { runId: v.id("runs"), target: vMoreTarget, attempt: v.number() },
   returns: v.null(),
   handler: async (ctx, { runId, target, attempt }) => {
-    const { run, intention, brief, plan }: RunContext = await ctx.runQuery(internal.discovery.loadRunContext, { runId });
+    const { run, intention, brief, plan, requesterCard }: RunContext = await ctx.runQuery(internal.discovery.loadRunContext, { runId });
     if (run.more?.attempt !== attempt || run.more.status !== "running") return null;
     const c: Ctx = {
       ctx, runId,
-      budget: { ...run.budget }, partial: false, startedAt: Date.now(), members: false,
+      budget: { ...run.budget }, partial: false, startedAt: Date.now(), members: false, requesterCard,
     };
     let added = 0;
     let error: string | null = null;
@@ -310,7 +323,9 @@ export const loadRunContext = internalQuery({
     if (!intention || !brief) throw new Error("Run inputs are missing");
     const plan = await ctx.db.get(brief.planId);
     if (!plan) throw new Error("Solution plan is missing");
-    return { run, intention, brief, plan };
+    // What another member's agent may read about the requester: their card without their name or private terms.
+    const requesterCard = blindNetworkCard(intention, await ctx.db.get(intention.userId));
+    return { run, intention, brief, plan, requesterCard };
   },
 });
 
@@ -324,12 +339,26 @@ export const patchRun = internalMutation({
     budget: v.optional(v.object({ searchQueries: v.number(), fetchedPages: v.number(), modelCalls: v.number() })),
     error: v.optional(v.string()),
     completedAt: v.optional(v.number()),
+    onlyIfRunning: v.optional(v.boolean()),
   },
-  handler: async (ctx, { runId, ...patch }) => {
+  returns: v.boolean(),
+  handler: async (ctx, { runId, onlyIfRunning, ...patch }) => {
+    // The watchdog may have stopped the run while the action was still working. Its verdict stands.
+    const run = await ctx.db.get(runId);
+    if (!run || (onlyIfRunning && run.status !== "running")) return false;
     const clean = Object.fromEntries(Object.entries(patch).filter(([, val]) => val !== undefined));
     await ctx.db.patch(runId, clean);
+    return true;
   },
 });
+
+/**
+ * A run's rows are written only while the run exists. A search that is still working after its memory or
+ * account was deleted stops here, so it leaves nothing behind.
+ */
+async function requireRun(ctx: MutationCtx, runId: Id<"runs">): Promise<void> {
+  if (!(await ctx.db.get(runId))) throw new ConvexError("This search was deleted");
+}
 
 export const logEvent = internalMutation({
   args: {
@@ -343,6 +372,8 @@ export const logEvent = internalMutation({
     error: v.union(v.string(), v.null()),
   },
   handler: async (ctx, args) => {
+    // The last event of a failed run is written from a catch block, so a deleted run is passed over quietly.
+    if (!(await ctx.db.get(args.runId))) return;
     await ctx.db.insert("runEvents", { ...args, at: Date.now() });
   },
 });
@@ -363,6 +394,7 @@ export const insertHypotheses = internalMutation({
     ),
   },
   handler: async (ctx, { runId, rows }) => {
+    await requireRun(ctx, runId);
     for (const r of rows) await ctx.db.insert("hypotheses", { runId, ...r });
   },
 });
@@ -383,6 +415,7 @@ export const insertSources = internalMutation({
   },
   returns: v.array(v.id("sources")),
   handler: async (ctx, { runId, round, rows }) => {
+    await requireRun(ctx, runId);
     const notFetched = {
       status: "not_fetched" as const, provider: null, cacheState: null, fetchedAt: null, contentLength: null,
       truncated: false, latencyMs: null, error: null, providerChain: [],
@@ -412,7 +445,10 @@ export const insertOpportunity = internalMutation({
     conditions: v.array(vCondition),
     fetched: v.boolean(),
   },
-  handler: async (ctx, args) => ctx.db.insert("opportunities", args),
+  handler: async (ctx, args) => {
+    await requireRun(ctx, args.runId);
+    return ctx.db.insert("opportunities", args);
+  },
 });
 
 export const insertCandidates = internalMutation({
@@ -422,19 +458,22 @@ export const insertCandidates = internalMutation({
       v.object({
         intentionId: v.id("intentions"),
         userId: v.id("users"),
+        intentionRevision: v.number(),
         retrievedBy: v.array(v.string()),
         similarity: v.number(),
         networkCard: vNetworkCard,
       }),
     ),
   },
-  returns: v.array(v.id("candidates")),
+  returns: v.array(v.union(v.id("candidates"), v.null())),
   handler: async (ctx, { runId, rows }) => {
-    const ids: Id<"candidates">[] = [];
+    await requireRun(ctx, runId);
+    const ids: (Id<"candidates"> | null)[] = [];
     for (const r of rows) {
-      ids.push(
-        await ctx.db.insert("candidates", { runId, ...r, requesterCheck: null, counterpart: null, status: "retrieved", rejectionReason: null }),
-      );
+      // Retrieval ran a while ago. A member who has since left, or hidden or deleted the intention, is not written down.
+      const theirs = await ctx.db.get(r.intentionId);
+      const open = theirs && theirs.revision === r.intentionRevision && isOpen(theirs, await ctx.db.get(r.userId));
+      ids.push(open ? await ctx.db.insert("candidates", { runId, ...r, requesterCheck: null, counterpart: null, status: "retrieved", rejectionReason: null }) : null);
     }
     return ids;
   },
@@ -449,8 +488,16 @@ export const patchCandidate = internalMutation({
     rejectionReason: v.optional(v.union(v.string(), v.null())),
     privateNote: v.optional(v.object({ reasonForMember: v.string() })),
   },
-  handler: async (ctx, { candidateId, privateNote, ...patch }) => {
-    const clean = Object.fromEntries(Object.entries(patch).filter(([, val]) => val !== undefined));
+  handler: async (ctx, { candidateId, privateNote, counterpart, ...patch }) => {
+    const candidate = await ctx.db.get(candidateId);
+    if (!candidate) return; // the member it describes deleted their account while the check ran
+    const clean: Record<string, unknown> = Object.fromEntries(Object.entries(patch).filter(([, val]) => val !== undefined));
+    // The other member's agent wrote its note with their private details in view. Their identifiers come out
+    // before anything it wrote is stored in the requester's run or read by the ranking model.
+    const theirs = await ctx.db.get(candidate.intentionId);
+    const who = identifyingTerms({ blockedTerms: theirs?.blockedTerms ?? [] }, await ctx.db.get(candidate.userId));
+    if (counterpart) clean.counterpart = { ...counterpart, sharedNote: hideIdentifiers(counterpart.sharedNote, who), questions: counterpart.questions.map((q) => hideIdentifiers(q, who)) };
+    if (typeof clean.rejectionReason === "string") clean.rejectionReason = hideIdentifiers(clean.rejectionReason, who);
     await ctx.db.patch(candidateId, clean);
     if (privateNote) await ctx.db.insert("counterpartPrivate", { candidateId, ...privateNote });
   },
@@ -492,6 +539,7 @@ export const insertPeople = internalMutation({
   },
   returns: v.null(),
   handler: async (ctx, { runId, rows }) => {
+    await requireRun(ctx, runId);
     for (const r of rows) await ctx.db.insert("people", { runId, ...r });
     return null;
   },
@@ -530,14 +578,19 @@ export const insertOptions = internalMutation({
     ),
   },
   handler: async (ctx, { runId, rows }) => {
-    for (const r of rows) await ctx.db.insert("options", { runId, ...r });
+    await requireRun(ctx, runId);
+    for (const r of rows) {
+      // Ranking read the candidates a while ago. One whose member has since deleted their account is left out.
+      if (r.candidateId && !(await ctx.db.get(r.candidateId))) continue;
+      await ctx.db.insert("options", { runId, ...r });
+    }
   },
 });
 
 // ---------- Coordinator ----------
 
 type Snapshot = { sources: Doc<"sources">[]; opportunities: Doc<"opportunities">[]; candidates: Doc<"candidates">[] };
-type RunContext = { run: Doc<"runs">; intention: Doc<"intentions">; brief: Doc<"searchBriefs">; plan: Doc<"solutionPlans"> };
+type RunContext = { run: Doc<"runs">; intention: Doc<"intentions">; brief: Doc<"searchBriefs">; plan: Doc<"solutionPlans">; requesterCard: NetworkCard };
 
 type Ctx = {
   ctx: ActionCtx;
@@ -546,6 +599,7 @@ type Ctx = {
   partial: boolean;
   startedAt: number;
   members: boolean; // false for a private intention: public options only
+  requesterCard: NetworkCard; // the requester's card as another member's agent may read it
 };
 
 async function event(
@@ -595,14 +649,15 @@ async function task<T>(c: Ctx, stage: RunStage, label: string, fn: () => Promise
 export const runPipeline = internalAction({
   args: { runId: v.id("runs") },
   handler: async (ctx, { runId }): Promise<void> => {
-    const { run, intention, brief, plan }: RunContext = await ctx.runQuery(internal.discovery.loadRunContext, { runId });
+    const { run, intention, brief, plan, requesterCard }: RunContext = await ctx.runQuery(internal.discovery.loadRunContext, { runId });
     if (run.status !== "running") return;
-    const c: Ctx = { ctx, runId, budget: { searchQueries: 0, fetchedPages: 0, modelCalls: 0 }, partial: false, startedAt: Date.now(), members: intention.audience === "network" };
+    const c: Ctx = { ctx, runId, budget: { searchQueries: 0, fetchedPages: 0, modelCalls: 0 }, partial: false, startedAt: Date.now(), members: intention.audience === "network", requesterCard };
 
     try {
       await pipeline(c, intention, brief, plan);
       const status = c.partial ? "partial" : "succeeded";
-      await ctx.runMutation(internal.discovery.patchRun, { runId, stage: "complete", status, budget: c.budget, completedAt: Date.now() });
+      const finished: boolean = await ctx.runMutation(internal.discovery.patchRun, { runId, stage: "complete", status, budget: c.budget, completedAt: Date.now(), onlyIfRunning: true });
+      if (!finished) return;
       await event(c, "complete", "stage", c.partial ? "partial" : "succeeded", c.partial ? "Complete with partial results" : "Complete", {
         durationMs: Date.now() - c.startedAt,
       });
@@ -610,7 +665,7 @@ export const runPipeline = internalAction({
       if (c.members) await ctx.runMutation(internal.matchmaker.proposeFromRun, { runId });
     } catch (e) {
       const message = (e as Error).message;
-      await ctx.runMutation(internal.discovery.patchRun, { runId, status: "failed", error: message, budget: c.budget, completedAt: Date.now() });
+      await ctx.runMutation(internal.discovery.patchRun, { runId, status: "failed", error: message, budget: c.budget, completedAt: Date.now(), onlyIfRunning: true });
       await event(c, "complete", "stage", "failed", "Run failed", { error: message });
     }
   },
@@ -677,14 +732,17 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
     );
     members = mergeMembers(members, extra);
     await event(c, "discovery", "retrieval", "succeeded", `Retrieved again with ${revealed.length} source-derived ${revealed.length === 1 ? "capability" : "capabilities"}`, {
-      detail: { top: extra.slice(0, 5).map((m) => ({ name: m.label, similarity: m.similarity, by: m.retrievedBy })) },
+      detail: { top: extra.slice(0, 5).map((m) => ({ similarity: m.similarity, by: m.retrievedBy })) },
     });
   }
-  const kept = members.filter((m) => m.retrievedBy.length > 0).slice(0, LIMITS.candidates);
-  const candidateIds = await c.ctx.runMutation(internal.discovery.insertCandidates, {
+  const found = members.filter((m) => m.retrievedBy.length > 0).slice(0, LIMITS.candidates);
+  const written = await c.ctx.runMutation(internal.discovery.insertCandidates, {
     runId: c.runId,
-    rows: kept.map((m) => ({ intentionId: m.intentionId, userId: m.userId, retrievedBy: m.retrievedBy, similarity: m.similarity, networkCard: m.networkCard })),
+    rows: found.map((m) => ({ intentionId: m.intentionId, userId: m.userId, intentionRevision: m.intentionRevision, retrievedBy: m.retrievedBy, similarity: m.similarity, networkCard: m.networkCard })),
   });
+  // A member who left or changed their intention since retrieval was not written down, and is not checked.
+  const kept = found.filter((_, i) => written[i] !== null);
+  const candidateIds = written.filter((id) => id !== null);
 
   // 3. Compatibility checks: requester side in one batch, then isolated counterpart checks.
   await setStage(c, "compatibility_checks");
@@ -718,12 +776,13 @@ async function pipeline(c: Ctx, intention: Doc<"intentions">, brief: Doc<"search
     });
     if (!reason) passing.push(s);
   }
-  const requesterNetworkCard = toNetworkCard(card);
+  // The other member's agent reads the requester's card without identifiers.
+  const requesterNetworkCard = c.requesterCard;
   const toCheck = passing.slice(0, LIMITS.counterpartChecks);
   await Promise.all(
     toCheck.map(async (s) => {
       try {
-        const result = await task(c, "compatibility_checks", `Counterpart check for ${s.member.label}, with that member's private constraints`, async () => {
+        const result = await task(c, "compatibility_checks", "Counterpart check for a member, with that member's private constraints", async () => {
           const started = Date.now();
           const value = await counterpartCheck(c.ctx, { memberIntentionId: s.member.intentionId, requesterCard: requesterNetworkCard });
           return { value, durationMs: Date.now() - started };
@@ -857,7 +916,8 @@ async function memberBranch(c: Ctx, intention: Doc<"intentions">, capabilities: 
     durationMs: Date.now() - started,
     detail: {
       queries: queries.map((q) => ({ label: q.label, text: q.text, fields: q.fields })),
-      top: found.slice(0, 8).map((m) => ({ name: m.label, similarity: m.similarity, by: m.retrievedBy })),
+      // The log says how well members matched. It never says who they are or what they are working on.
+      top: found.slice(0, 8).map((m) => ({ similarity: m.similarity, by: m.retrievedBy })),
     },
   });
   return found;
@@ -878,7 +938,9 @@ async function publicBranch(
   const queries: string[] = [];
   for (const q of rawQueries) {
     const reason = guardQuery(q, blockedTerms);
-    if (reason) await event(c, stage, "guard", "skipped", `Blocked an outbound query: ${reason}`, { detail: { query: q } });
+    // A blocked term can be another member's intention title, so the log says a term matched and not which one.
+    // The query is never recorded: it holds the text that matched, whichever check stopped it first.
+    if (reason) await event(c, stage, "guard", "skipped", `Blocked an outbound query: ${reason.startsWith("Contains blocked term") ? "Contains a blocked term" : reason}`);
     else queries.push(q);
   }
   if (!queries.length) throw new Error("No query passed the outbound guard");
@@ -1018,7 +1080,9 @@ async function followUp(c: Ctx, brief: Doc<"searchBriefs">, intention: Doc<"inte
   // Members are described without names or network-only context.
   const people = snap.candidates
     .filter((m) => m.counterpart || m.status === "shortlisted")
-    .map((m, i) => `Member ${String.fromCharCode(65 + i)}: ${m.counterpart?.outcome ?? "not checked"}; open questions: ${m.counterpart?.questions.join("; ") || "none"}`);
+    // Only the outcome. The decision's reason and question are shown on the run page before any proposal,
+    // so nothing a member's agent wrote may reach this prompt.
+    .map((m, i) => `Member ${String.fromCharCode(65 + i)}: ${m.counterpart?.outcome ?? "not checked"}`);
   // Missing facts on public options, listed explicitly so the decision can weigh them against hard constraints.
   const openFacts = snap.opportunities.flatMap((o, i) =>
     o.conditions.filter((x) => x.status !== "confirmed").map((x) => `o${i + 1} ${x.label}: ${x.value ?? "not stated"} (${x.status})`),
@@ -1053,7 +1117,8 @@ If you run it, write at most 4 queries. Use these approved topics, generic words
     followUp: { status: "running", question: decision.question, affects: decision.affects, reason: decision.reason },
   });
   await event(c, "followup_decision", "decision", "info", `Follow-up search: ${decision.question ?? decision.reason}`, {
-    detail: { affects: decision.affects, queries: decision.queries },
+    // The queries are not recorded here. One that the guard blocks below would show what it matched.
+    detail: { affects: decision.affects },
   });
   try {
     const result = await publicBranch(c, "followup", decision.queries.slice(0, LIMITS.followupQueries), [...brief.blockedTerms, ...memberNames], intention.card.title);
@@ -1128,6 +1193,8 @@ Private constraints (owner only): ${card.privateConstraints.map((x) => `${x.labe
 Public opportunities:
 ${oppAlias.map(({ alias, o }) => `${alias}. ${o.title} <${o.url}> page ${o.fetched ? "read" : "NOT read"}. Route: ${o.participationRoute ?? "unknown"}\n  Conditions: ${o.conditions.map((x) => `${x.label}=${x.value ?? "unknown"} [${x.status}]`).join("; ") || "none"}`).join("\n") || "none"}
 
+A public option describes a public opportunity only. Never mention a member, or anything from a member's fields, in an option that is not about that member.
+
 Members (unnamed, fields their owners share with the network):
 ${candAlias.map(({ alias, m }) => `${alias}. ${m.networkCard.title}. Aim: ${m.networkCard.aim}. Offers: ${m.networkCard.contributions.join("; ")}. Timing: ${m.networkCard.timing ?? "unknown"}. Hard: ${m.networkCard.hardConstraints.map((x) => `${x.label}: ${x.value ?? "unknown"}`).join("; ") || "none"}.
   Counterpart agent: ${m.counterpart ? `${m.counterpart.outcome}. "${m.counterpart.sharedNote}" Questions: ${m.counterpart.questions.join("; ") || "none"}` : "not checked"}`).join("\n") || "none"}`,
@@ -1135,7 +1202,7 @@ ${candAlias.map(({ alias, m }) => `${alias}. ${m.networkCard.title}. Aim: ${m.ne
   );
 
   const hardLabels = card.hardConstraints.map((h) => h.label);
-  const rows = ranking.options.map((o, i) => {
+  let rows = ranking.options.map((o, i) => {
     const cand = o.candidateId ? candAlias.find((x) => x.alias === o.candidateId)?.m : undefined;
     // For an offer, a member is the opportunity. Attaching a business to them is usually a competitor.
     if (intention.kind === "offer" && o.kind === "combined" && cand) {
@@ -1178,10 +1245,14 @@ ${candAlias.map(({ alias, m }) => `${alias}. ${m.networkCard.title}. Aim: ${m.ne
       excludedReason: excludedReason ?? (fitCategory === "not_a_fit" ? "Judged not a fit" : null),
     };
   });
+  // An option about a member that names no checked candidate is dropped. Nothing links it to that member,
+  // so nothing would delete it when they delete their account.
+  const unlinked = rows.filter((r) => r.kind !== "public" && !r.candidateId).length;
+  rows = rows.filter((r) => r.kind === "public" || r.candidateId);
   rows.sort((a, b) => Number(a.excluded) - Number(b.excluded) || FIT_ORDER[a.fitCategory] - FIT_ORDER[b.fitCategory] || a.rank - b.rank);
   rows.forEach((r, i) => (r.rank = rankOffset + i));
   await c.ctx.runMutation(internal.discovery.insertOptions, { runId: c.runId, rows });
   const counts = { public: 0, member: 0, combined: 0 };
   for (const r of rows) if (!r.excluded) counts[r.kind]++;
-  await event(c, "ranking", "decision", "info", `Ranked ${counts.public} public, ${counts.member} member, and ${counts.combined} combined options. ${rows.filter((r) => r.excluded).length} excluded.`);
+  await event(c, "ranking", "decision", "info", `Ranked ${counts.public} public, ${counts.member} member, and ${counts.combined} combined options. ${rows.filter((r) => r.excluded).length + unlinked} excluded.`);
 }

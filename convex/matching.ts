@@ -8,7 +8,7 @@ import { isMember } from "./members";
 import { pairKey } from "./secrets";
 import { toNetworkCard, zCounterpartCheck, zRequesterChecks, type IntentionCard, type NetworkCard } from "../lib/contracts";
 import { levelOf } from "../lib/proactiveness";
-import { normalizeText } from "../lib/rules";
+import { mentions, scrubIdentifiers } from "../lib/rules";
 
 const TOP_PER_QUERY = 4;
 // A member's own facets can fill the top results, so retrieval asks for more than it keeps.
@@ -25,6 +25,7 @@ export type RetrievalQuery = {
 export type RetrievedMember = {
   intentionId: Id<"intentions">;
   userId: Id<"users">;
+  intentionRevision: number;
   label: string; // names the intention, never the person
   similarity: number;
   retrievedBy: string[];
@@ -95,9 +96,50 @@ export const facetOwners = internalQuery({
     })),
 });
 
-/** True when the intention may be matched with other members right now. */
+/** True when the intention is open to other members: approved, not private, and its owner is still a member. */
+export function isOpen(intention: Doc<"intentions">, owner: Doc<"users"> | null): boolean {
+  return intention.status === "approved" && intention.audience === "network" && isMember(owner);
+}
+
+/** True when a new search may find this intention. A member who paused proposals is not found, but stays indexed. */
 export function isMatchable(intention: Doc<"intentions">, owner: Doc<"users"> | null): boolean {
-  return intention.status === "approved" && intention.audience === "network" && isMember(owner) && levelOf(owner?.proactiveness).level > 0;
+  return isOpen(intention, owner) && levelOf(owner?.proactiveness).level > 0;
+}
+
+export type Identifiers = { terms: string[]; nameParts: string[] };
+
+/** What must not reach another member before both accept: the owner's name and what their agent marked private. */
+export function identifyingTerms(intention: Pick<Doc<"intentions">, "blockedTerms">, owner: Doc<"users"> | null): Identifiers {
+  const name = owner?.name?.trim() ?? "";
+  const marked = intention.blockedTerms.map((t) => t.trim());
+  return {
+    terms: [...marked, name].filter((t) => t.length >= 3),
+    // Removed only as written: single names, and two-letter private terms such as "GE", which would otherwise
+    // also remove everyday words like "it" or "us".
+    nameParts: [...name.split(/\s+/), ...marked.filter((t) => t.length === 2)].filter((t) => t.length >= 2),
+  };
+}
+
+/** Removes one or more members' identifiers from a text. */
+export function hideIdentifiers(text: string, ...who: Identifiers[]): string {
+  return scrubIdentifiers(text, who.flatMap((w) => w.terms), who.flatMap((w) => w.nameParts));
+}
+
+/** The card another member's search and agent may read, with identifiers removed. */
+export function blindNetworkCard(intention: Doc<"intentions">, owner: Doc<"users"> | null): NetworkCard {
+  const who = identifyingTerms(intention, owner);
+  const clean = (t: string) => hideIdentifiers(t, who);
+  const card = toNetworkCard(intention.card);
+  return {
+    ...card,
+    title: clean(card.title),
+    aim: clean(card.aim),
+    blocker: card.blocker === null ? null : clean(card.blocker),
+    contributions: card.contributions.map(clean),
+    timing: card.timing === null ? null : clean(card.timing),
+    hardConstraints: card.hardConstraints.map((c) => ({ ...c, label: clean(c.label), value: c.value === null ? null : clean(c.value) })),
+    softConstraints: card.softConstraints.map((c) => ({ ...c, label: clean(c.label), value: c.value === null ? null : clean(c.value) })),
+  };
 }
 
 export const matchableIntentions = internalQuery({
@@ -108,14 +150,15 @@ export const matchableIntentions = internalQuery({
     for (const id of intentionIds) {
       const it = await ctx.db.get(id);
       if (!it || it.userId === requesterId) continue;
-      if (!isMatchable(it, await ctx.db.get(it.userId))) continue;
+      const owner = await ctx.db.get(it.userId);
+      if (!isMatchable(it, owner)) continue;
       if (!blocked.has(it.userId)) {
         const key = pairKey(requesterId, it.userId);
         blocked.set(it.userId, (await ctx.db.query("blocks").withIndex("by_pair", (q) => q.eq("pairKey", key)).first()) !== null);
       }
       if (blocked.get(it.userId)) continue;
-      const networkCard = toNetworkCard(it.card);
-      out.push({ intentionId: it._id, userId: it.userId, label: memberLabel(networkCard), networkCard });
+      const networkCard = blindNetworkCard(it, owner);
+      out.push({ intentionId: it._id, userId: it.userId, intentionRevision: it.revision, label: memberLabel(networkCard), networkCard });
     }
     return out;
   },
@@ -138,7 +181,8 @@ export const forIndexing = internalQuery({
   args: { intentionId: v.id("intentions") },
   handler: async (ctx, { intentionId }) => {
     const it = await ctx.db.get(intentionId);
-    if (!it || !isMatchable(it, await ctx.db.get(it.userId))) return null;
+    // A paused member stays indexed, so resuming needs no reindex. Retrieval skips them while they are paused.
+    if (!it || !isOpen(it, await ctx.db.get(it.userId))) return null;
     return { revision: it.revision, card: it.card };
   },
 });
@@ -167,10 +211,13 @@ export const replaceFacets = internalMutation({
     facets: v.array(v.object({ field: v.union(v.literal("aim"), v.literal("blocker"), v.literal("contribution")), text: v.string(), embedding: v.array(v.float64()) })),
   },
   handler: async (ctx, { intentionId, revision, facets }) => {
-    await removeFacets(ctx, intentionId);
     const it = await ctx.db.get(intentionId);
-    // The intention may have changed while its texts were being embedded. A newer call indexes the newer state.
-    if (!it || it.revision !== revision || !isMatchable(it, await ctx.db.get(it.userId))) return;
+    // A paused member keeps their facets, as forIndexing says. Retrieval skips them while they are paused.
+    if (!it || !isOpen(it, await ctx.db.get(it.userId))) return removeFacets(ctx, intentionId);
+    // The intention changed while its texts were being embedded. The call for the newer revision indexes it,
+    // and this older call must not touch what that one wrote.
+    if (it.revision !== revision) return;
+    await removeFacets(ctx, intentionId);
     for (const f of facets) {
       await ctx.db.insert("facets", { intentionId, userId: it.userId, field: f.field, searchKey: `on:${f.field}`, text: f.text, embedding: f.embedding, revision });
     }
@@ -253,15 +300,15 @@ Requester (the fields they share with the network):
 ${cardText(args.requesterCard)}
 
 reasonForMember is shown only to your member: say in one or two sentences why this could be worth their time.
-sharedNote is all the requester will learn. Do not mention private constraints, even indirectly, and never name or describe who the member is.`,
+sharedNote and questions are all the requester's side will read. In both, do not mention private constraints, even indirectly, and never name or describe who the member is.`,
   });
-  // Field-level guard: drop a shared note that repeats a private constraint value.
-  const leaks = member.card.privateConstraints
-    .map((c) => c.value)
-    .filter((val): val is string => !!val && val.length > 3)
-    .some((val) => normalizeText(value.sharedNote).includes(normalizeText(val)));
+  // Field-level guard: drop a shared note or a question that repeats a private constraint value.
+  // A short value such as "$80" counts too, so the match is on whole words.
+  const privateValues = member.card.privateConstraints.map((c) => c.value).filter((val): val is string => !!val);
+  const leaks = (t: string) => privateValues.some((val) => mentions(t, val));
   return {
     ...value,
-    sharedNote: leaks ? "This member's agent responded, but its note referenced a private detail and was withheld." : value.sharedNote,
+    sharedNote: leaks(value.sharedNote) ? "This member's agent responded, but its note referenced a private detail and was withheld." : value.sharedNote,
+    questions: value.questions.filter((q) => !leaks(q)),
   };
 }

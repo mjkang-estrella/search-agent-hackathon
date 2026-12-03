@@ -5,22 +5,31 @@ import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/s
 import type { Doc, Id } from "./_generated/dataModel";
 import { markSeen, notify } from "./delivery";
 import { withdrawForMember } from "./matchmaker";
-import { requireAdmin, requireMember } from "./members";
+import { isMember, requireAdmin, requireMember, viewerDoc } from "./members";
 import { pairKey } from "./secrets";
 
 const MAX_MESSAGE_CHARS = 4000;
 /** A person typing does not send more than this in a minute. It stops a script from flooding the other member. */
 const MESSAGES_PER_MINUTE = 30;
 
-async function membership(ctx: QueryCtx, conversationId: Id<"conversations">) {
-  const member = await requireMember(ctx);
+/** The caller's seat in a conversation, or null when they have none: not a member, not in it, or it is gone. */
+async function seat(ctx: QueryCtx, conversationId: Id<"conversations">) {
+  const member = await viewerDoc(ctx);
+  if (!member || !isMember(member)) return null;
   const row = await ctx.db
     .query("conversationMembers")
     .withIndex("by_conversation_user", (q) => q.eq("conversationId", conversationId).eq("userId", member._id))
     .first();
   const conversation = row ? await ctx.db.get(conversationId) : null;
-  if (!row || !conversation) throw new ConvexError("Conversation not found");
-  return { member, row, conversation };
+  return row && conversation ? { member, row, conversation } : null;
+}
+
+/** The same for a change, which fails when the caller has no seat. */
+async function membership(ctx: QueryCtx, conversationId: Id<"conversations">) {
+  await requireMember(ctx);
+  const found = await seat(ctx, conversationId);
+  if (!found) throw new ConvexError("Conversation not found");
+  return found;
 }
 
 async function person(ctx: QueryCtx, userId: Id<"users">) {
@@ -43,6 +52,7 @@ export async function conversationList(ctx: QueryCtx, userId: Id<"users">) {
     const conversation = await ctx.db.get(row.conversationId);
     if (!conversation) return null;
     const proposal = await ctx.db.get(conversation.proposalId);
+    const other = await person(ctx, row.otherId);
     const last = await ctx.db
       .query("messages")
       .withIndex("by_conversation_created_at", (q) => q.eq("conversationId", row.conversationId))
@@ -50,11 +60,11 @@ export async function conversationList(ctx: QueryCtx, userId: Id<"users">) {
       .first();
     return {
       _id: conversation._id,
-      other: await person(ctx, row.otherId),
+      other,
       about: proposal ? (proposal.firstId === userId ? proposal.forFirst.yourTitle : proposal.forSecond.yourTitle) : null,
       lastMessage: last ? { text: last.text.slice(0, 140), mine: last.senderId === userId, at: last.createdAt } : null,
       unread: await unreadCount(ctx, row),
-      closed: conversation.closedBy !== null,
+      closed: conversation.closedBy !== null || other.left,
       at: conversation.lastMessageAt ?? conversation.createdAt,
     };
   }));
@@ -63,21 +73,31 @@ export async function conversationList(ctx: QueryCtx, userId: Id<"users">) {
 
 export const listConversations = query({
   args: {},
-  handler: async (ctx) => conversationList(ctx, (await requireMember(ctx))._id),
+  handler: async (ctx) => {
+    // The header reads this on every page, so someone who is not a member gets an empty list, not an error.
+    const viewer = await viewerDoc(ctx);
+    return viewer && isMember(viewer) ? conversationList(ctx, viewer._id) : [];
+  },
 });
 
+/** One conversation, or null when the caller cannot open it. The id comes from the page address, so it may be malformed. */
 export const getConversation = query({
-  args: { conversationId: v.id("conversations") },
-  handler: async (ctx, { conversationId }) => {
-    const { member, row, conversation } = await membership(ctx, conversationId);
+  args: { conversationId: v.string() },
+  handler: async (ctx, args) => {
+    const conversationId = ctx.db.normalizeId("conversations", args.conversationId);
+    const found = conversationId ? await seat(ctx, conversationId) : null;
+    if (!found) return null;
+    const { member, row, conversation } = found;
+    const other = await person(ctx, row.otherId);
     const proposal = await ctx.db.get(conversation.proposalId);
     const mine = proposal ? (proposal.firstId === member._id ? proposal.forFirst : proposal.forSecond) : null;
     return {
       _id: conversation._id,
-      other: await person(ctx, row.otherId),
+      other,
       // Why the two were introduced: each side's intention title and the reason Relay gave this member.
       context: mine && { yourTitle: mine.yourTitle, theirTitle: mine.theirTitle, why: mine.why },
-      closed: conversation.closedBy !== null,
+      // Nobody can write to a member who left or was removed.
+      closed: conversation.closedBy !== null || other.left,
       closedByYou: conversation.closedBy === member._id,
     };
   },
@@ -86,7 +106,9 @@ export const getConversation = query({
 export const listMessages = query({
   args: { conversationId: v.id("conversations"), paginationOpts: paginationOptsValidator },
   handler: async (ctx, { conversationId, paginationOpts }) => {
-    const { member } = await membership(ctx, conversationId);
+    const found = await seat(ctx, conversationId);
+    if (!found) return { page: [], isDone: true, continueCursor: "" };
+    const { member } = found;
     const result = await ctx.db
       .query("messages")
       .withIndex("by_conversation_created_at", (q) => q.eq("conversationId", conversationId))
@@ -101,6 +123,7 @@ export const sendMessage = mutation({
   handler: async (ctx, { conversationId, text }) => {
     const { member, row, conversation } = await membership(ctx, conversationId);
     if (conversation.closedBy !== null) throw new ConvexError("This conversation is closed");
+    if ((await person(ctx, row.otherId)).left) throw new ConvexError("This member is no longer on Relay");
     const body = text.trim();
     if (!body) throw new ConvexError("Write a message");
     if (body.length > MAX_MESSAGE_CHARS) throw new ConvexError(`A message is limited to ${MAX_MESSAGE_CHARS.toLocaleString("en-US")} characters`);
@@ -181,7 +204,7 @@ export const listReports = query({
         reason: r.reason,
         createdAt: r.createdAt,
         reporter: { name: reporter?.name ?? "Member", email: reporter?.email ?? null },
-        reported: { _id: r.reportedId, name: reported?.name ?? "Member", email: reported?.email ?? null, removed: reported?.removedAt !== undefined },
+        reported: { _id: r.reportedId, name: reported?.name ?? "Member", email: reported?.email ?? null, removed: reported?.banned === true },
         messages: messages.reverse().map((m) => ({ fromReported: m.senderId === r.reportedId, text: m.text, createdAt: m.createdAt })),
       };
     }));
