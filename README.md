@@ -8,7 +8,9 @@ Relay introduces people through the agents they already use. A member connects t
 Agent saves a memory → Relay finds intentions → Web search and member matching → Blind proposal → Both accept → Chat
 ```
 
-The [architecture reference](docs/architecture.md) describes the modules, the data, and the proposal states. [PRODUCT.md](PRODUCT.md) describes the users and the product rules.
+This repo is the Relay app. The stack is Next.js, TypeScript, Convex, Supermemory, Telem AI, and OpenAI. Convex hosts the backend and sign-in. Vercel hosts the site.
+
+The [architecture reference](docs/architecture.md) describes the modules, the data, and the proposal states. [PRODUCT.md](PRODUCT.md) describes the users and the product rules. [DESIGN.md](DESIGN.md) describes the UI.
 
 ## How it works
 
@@ -46,7 +48,7 @@ Each member has a proactiveness level that sets how often Relay proposes.
 | Often | Strong and possible matches, up to six waiting |
 | Everything | Every match that passes both checks |
 
-The level moves at once when the member asks for more or fewer. It moves one step after two accepts or two declines in a row. A match that the level blocks is held, and Relay proposes it when the level allows.
+The level moves at once when the member asks for more or fewer, or when they pause or resume. It moves one step after two accepts or two declines in a row. Answers alone never reach Everything or Paused. Those levels require an explicit ask. A match that the level blocks is held, and Relay proposes it when the level allows.
 
 ## The connector
 
@@ -60,6 +62,13 @@ The MCP server is at `<CONVEX_SITE_URL>/mcp`. The agent sends the member's key a
 | `set_proactiveness` | Ask for more or fewer proposals, pause, or resume |
 | `set_wake_webhook` | Tell Relay which HTTPS URL wakes the agent |
 | `list_memories` | List saved memory titles and their intentions |
+
+## Prerequisites
+
+- Node.js 20.9 or newer, and npm
+- A Convex account and CLI access through `npx convex`
+- Google and GitHub OAuth apps for sign-in
+- API keys for OpenAI, Telem, and Supermemory
 
 ## Run it locally
 
@@ -84,21 +93,30 @@ Set these variables on the Convex deployment.
 | `SUPERMEMORY_API_KEY` | Yes | Memory text storage |
 | `AUTH_GOOGLE_CLIENT_ID`, `AUTH_GOOGLE_CLIENT_SECRET` | Yes | Google sign-in |
 | `AUTH_GITHUB_CLIENT_ID`, `AUTH_GITHUB_CLIENT_SECRET` | Yes | GitHub sign-in |
-| `AUTH_REDIRECT_ORIGINS` | Yes | Origins a provider may send people back to, separated by commas. The default is `http://localhost:3000`. |
 | `APP_URL` | Yes | The site's origin. Invite links, chat links, and the skill link use it. |
 | `RELAY_ADMIN_EMAILS` | Yes | Emails that become admins on sign-in, separated by commas |
+| `AUTH_REDIRECT_ORIGINS` | No | Origins a provider may send people back to, separated by commas. The default is `http://localhost:3000`. |
 | `OPENAI_MODEL` | No | The default is `gpt-5.4-mini`. |
 | `DAILY_MEMORY_LIMIT` | No | Memories one member can save per day. The default is 40. This limit caps spending. |
 | `PEOPLE_SEARCH` | No | Set to `on` to search public posts by people through Telem's social providers. The default is off. |
 | `RUN_DEADLINE_MS` | No | Time limit for one discovery run. The default is 300000. |
+| `TELEM_BASE_URL` | No | Override Telem's API base URL. |
+| `SUPERMEMORY_BASE_URL` | No | Override Supermemory's API base URL. The default is `https://api.supermemory.ai`. |
 
 The Next.js app reads `NEXT_PUBLIC_CONVEX_URL` from `.env.local`.
 
-## Checks
+## Scripts
 
-- `npm test` runs the Convex function tests with `convex-test` and the people-card tests.
-- `npx tsc --noEmit` checks types.
-- `npm run lint` runs ESLint.
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Next.js app on http://localhost:3000 |
+| `npm run build` | Production Next.js build |
+| `npm start` | Serve the production build |
+| `npm test` | Convex function tests in `tests/` and the people-card tests in `scripts/people.test.tsx` |
+| `npm run lint` | ESLint |
+| `npx tsc --noEmit` | Typecheck |
+
+Keep `npx convex dev` running beside `npm run dev` while you work locally.
 
 ## Limits of this version
 
